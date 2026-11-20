@@ -618,6 +618,10 @@ struct v4l2r_driver {
 	struct v4l2r_converter converter;
 	bool converter_probed;
 	bool has_converter;
+
+	/* Whether a decoder writes P010 itself (see v4l2r_tenbit_via_converter). */
+	bool p010_probed;
+	bool p010_native;
 };
 
 void v4l2r_lock_surface_api(struct VADriverVTable *vtable);
@@ -791,6 +795,7 @@ void v4l2r_context_release_capture(struct v4l2r_context *ctx, int index);
  * (10-bit configs, undisplayable CAPTURE formats), so plain 8-bit clients
  * never pay for the scan. */
 bool v4l2r_converter_available(struct v4l2r_driver *drv);
+bool v4l2r_tenbit_via_converter(struct v4l2r_driver *drv);
 
 /* Whether the detected converter can read this pixelformat. */
 bool v4l2r_converter_supports(struct v4l2r_driver *drv, uint32_t pixelformat);
