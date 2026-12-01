@@ -721,6 +721,17 @@ static bool driver_supports_profile(struct v4l2r_driver *drv, VAProfile profile)
 
 /* --- config --- */
 
+static void add_profile_unique(VAProfile *profiles, int *count,
+			       VAProfile profile)
+{
+	for (int i = 0; i < *count; i++) {
+		if (profiles[i] == profile)
+			return;
+	}
+	if (*count < V4L2R_MAX_PROFILES)
+		profiles[(*count)++] = profile;
+}
+
 VAStatus v4l2r_QueryConfigProfiles(VADriverContextP va_ctx, VAProfile *profiles,
 				   int *num_profiles)
 {
@@ -729,6 +740,8 @@ VAStatus v4l2r_QueryConfigProfiles(VADriverContextP va_ctx, VAProfile *profiles,
 
 	if (!profiles || !num_profiles)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	v4l2r_ensure_encoders(drv);
 
 	pthread_mutex_lock(&drv->mutex);
 
@@ -746,17 +759,33 @@ VAStatus v4l2r_QueryConfigProfiles(VADriverContextP va_ctx, VAProfile *profiles,
 		for (unsigned int j = 0; j < list[i]->nb_profiles; j++) {
 			if (!driver_supports_profile(drv, list[i]->profiles[j]))
 				continue;
-			if (count < V4L2R_MAX_PROFILES)
-				profiles[count++] = list[i]->profiles[j];
+			add_profile_unique(profiles, &count,
+					   list[i]->profiles[j]);
 		}
 	}
 #endif
 
+	if (drv->nb_encoders) {
+		static const VAProfile enc_profiles[] = {
+			VAProfileH264ConstrainedBaseline,
+			VAProfileH264Main,
+			VAProfileH264High,
+			VAProfileHEVCMain,
+			VAProfileHEVCMain10,
+		};
+
+		for (unsigned int i = 0;
+		     i < sizeof(enc_profiles) / sizeof(enc_profiles[0]); i++) {
+			if (v4l2r_encoder_supports_profile(drv, enc_profiles[i]))
+				add_profile_unique(profiles, &count,
+						   enc_profiles[i]);
+		}
+	}
+
 	/* Video processing. Listed unconditionally so plain decode clients
 	 * enumerating profiles never trigger the converter device scan; the
 	 * entrypoint query performs the actual probe. */
-	if (count < V4L2R_MAX_PROFILES)
-		profiles[count++] = VAProfileNone;
+	add_profile_unique(profiles, &count, VAProfileNone);
 
 	pthread_mutex_unlock(&drv->mutex);
 
@@ -770,22 +799,25 @@ VAStatus v4l2r_QueryConfigEntrypoints(VADriverContextP va_ctx, VAProfile profile
 {
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	const struct v4l2r_codec *codec = v4l2r_codec_for_profile(profile);
+	int count = 0;
 
 	if (!entrypoints || !num_entrypoints)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	if (profile == VAProfileNone) {
-		*num_entrypoints = 0;
 		if (v4l2r_converter_available(drv))
-			entrypoints[(*num_entrypoints)++] =
-				VAEntrypointVideoProc;
-	} else if (codec && driver_supports_profile(drv, profile)) {
-		entrypoints[0] = VAEntrypointVLD;
-		*num_entrypoints = 1;
+			entrypoints[count++] = VAEntrypointVideoProc;
 	} else {
-		*num_entrypoints = 0;
+		if (codec && driver_supports_profile(drv, profile))
+			entrypoints[count++] = VAEntrypointVLD;
+		if (v4l2r_profile_may_encode(profile)) {
+			v4l2r_ensure_encoders(drv);
+			if (v4l2r_encoder_supports_profile(drv, profile))
+				entrypoints[count++] = VAEntrypointEncSlice;
+		}
 	}
 
+	*num_entrypoints = count;
 	return VA_STATUS_SUCCESS;
 }
 
@@ -796,6 +828,9 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	const struct v4l2r_codec *codec = NULL;
 	struct v4l2r_config *config;
+	uint32_t enc_rc_supported = 0;
+	uint32_t enc_rc_mode = 0;
+	bool is_encode = false;
 	VAConfigID id;
 
 	if (!config_id || num_attribs < 0 || (num_attribs && !attrib_list))
@@ -813,13 +848,36 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 				   vaProfileStr(profile));
 			return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 		}
+	} else if (entrypoint == VAEntrypointEncSlice) {
+		v4l2r_ensure_encoders(drv);
+		if (!v4l2r_encoder_supports_profile(drv, profile)) {
+			bool dec_ok = v4l2r_codec_for_profile(profile) &&
+				      driver_supports_profile(drv, profile);
+
+			v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_DEBUG,
+				   V4L2R_DIAG_UNSUPPORTED, "create-config", 0,
+				   "encode %s is not supported by any encoder",
+				   vaProfileStr(profile));
+			return dec_ok ? VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT :
+					VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+		}
+		enc_rc_supported = v4l2r_enc_rc_modes(drv, profile);
+		is_encode = true;
 	} else {
 		codec = v4l2r_codec_for_profile(profile);
 		if (!codec || !driver_supports_profile(drv, profile)) {
+			bool enc_ok = false;
+
+			if (v4l2r_profile_may_encode(profile)) {
+				v4l2r_ensure_encoders(drv);
+				enc_ok = v4l2r_encoder_supports_profile(drv, profile);
+			}
 			v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_DEBUG,
 				   V4L2R_DIAG_UNSUPPORTED, "create-config", 0,
 				   "profile %s is not supported by any decoder",
 				   vaProfileStr(profile));
+			if (enc_ok)
+				return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 			return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 		}
 
@@ -843,7 +901,10 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 	config->profile = profile;
 	config->entrypoint = entrypoint;
 	config->codec = codec;
-	config->rt_format = v4l2r_profile_rt_format(profile);
+	config->rt_format = is_encode ?
+		(profile == VAProfileHEVCMain10 ?
+			VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420) :
+		v4l2r_profile_rt_format(profile);
 
 	config->attributes[0].type = VAConfigAttribRTFormat;
 	config->attributes[0].value = config->rt_format;
@@ -865,9 +926,47 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 			continue;
 		}
 
+		if (is_encode &&
+		    attrib_list[i].type == VAConfigAttribRateControl) {
+			uint32_t rc = attrib_list[i].value;
+
+			if (!rc || (rc & ~enc_rc_supported)) {
+				pthread_mutex_lock(&drv->mutex);
+				v4l2r_handles_free(&drv->configs, id);
+				pthread_mutex_unlock(&drv->mutex);
+				v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_DEBUG,
+					   V4L2R_DIAG_UNSUPPORTED, "create-config", 0,
+					   "rate control 0x%x is not supported for %s",
+					   rc, vaProfileStr(profile));
+				return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+			}
+			enc_rc_mode = rc;
+		}
+
 		if (config->nb_attributes < V4L2R_MAX_CONFIG_ATTRIBUTES)
 			config->attributes[config->nb_attributes++] =
 				attrib_list[i];
+	}
+
+	if (is_encode) {
+		if (!enc_rc_mode) {
+			if (enc_rc_supported & VA_RC_VBR)
+				enc_rc_mode = VA_RC_VBR;
+			else if (enc_rc_supported & VA_RC_CQP)
+				enc_rc_mode = VA_RC_CQP;
+			else if (enc_rc_supported & VA_RC_CBR)
+				enc_rc_mode = VA_RC_CBR;
+			else
+				enc_rc_mode = enc_rc_supported;
+			if (config->nb_attributes < V4L2R_MAX_CONFIG_ATTRIBUTES) {
+				config->attributes[config->nb_attributes].type =
+					VAConfigAttribRateControl;
+				config->attributes[config->nb_attributes].value =
+					enc_rc_mode;
+				config->nb_attributes++;
+			}
+		}
+		config->rc_mode = enc_rc_mode;
 	}
 
 	*config_id = id;
@@ -924,11 +1023,13 @@ VAStatus v4l2r_GetConfigAttributes(VADriverContextP va_ctx, VAProfile profile,
 				   VAEntrypoint entrypoint,
 				   VAConfigAttrib *attrib_list, int num_attribs)
 {
-	(void)va_ctx;
-	(void)entrypoint;
-
 	if (num_attribs < 0 || (num_attribs && !attrib_list))
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	if (entrypoint == VAEntrypointEncSlice)
+		return v4l2r_enc_get_config_attributes(v4l2r_driver(va_ctx),
+						       profile, attrib_list,
+						       num_attribs);
 
 	for (int i = 0; i < num_attribs; i++) {
 		switch (attrib_list[i].type) {
@@ -1165,9 +1266,12 @@ VAStatus V4L2R_DRIVER_INIT(VADriverContextP va_ctx)
 	v4l2r_lock_surface_api(vtable);
 
 	enumerate_decoders(drv);
-	if (!drv->nb_decoders) {
+	if (!drv->nb_decoders)
+		v4l2r_ensure_encoders(drv);
+	if (!drv->nb_decoders && !drv->nb_encoders) {
 		v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_ERROR, V4L2R_DIAG_UNSUPPORTED,
-			   "driver-init", 0, "no V4L2 Request API decoder found");
+			   "driver-init", 0,
+			   "no V4L2 Request API decoder or stateful encoder found");
 		v4l2r_Terminate(va_ctx);
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}

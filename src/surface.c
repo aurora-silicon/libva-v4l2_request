@@ -25,6 +25,207 @@
 
 #include "v4l2_request.h"
 
+bool v4l2r_modifier_is_linear(uint64_t modifier)
+{
+#ifdef DRM_FORMAT_MOD_INVALID
+	return modifier == DRM_FORMAT_MOD_LINEAR ||
+	       modifier == DRM_FORMAT_MOD_INVALID;
+#else
+	return modifier == DRM_FORMAT_MOD_LINEAR;
+#endif
+}
+
+static uint32_t fourcc_to_v4l2_raw(uint32_t fourcc)
+{
+	if (fourcc == VA_FOURCC_NV12 || fourcc == DRM_FORMAT_NV12)
+		return V4L2_PIX_FMT_NV12;
+#if HAVE_V4L2_PIX_FMT_P010
+	if (fourcc == VA_FOURCC_P010 || fourcc == DRM_FORMAT_P010)
+		return V4L2_PIX_FMT_P010;
+#endif
+	return 0;
+}
+
+static VAStatus surface_import_prime2(struct v4l2r_surface *surface,
+				      const VADRMPRIMESurfaceDescriptor *desc,
+				      unsigned int width, unsigned int height)
+{
+	struct v4l2r_surface_backing *backing;
+	uint32_t pixelformat = fourcc_to_v4l2_raw(desc->fourcc);
+	unsigned int obj0, obj1;
+	uint32_t off0, off1, pitch0, pitch1;
+
+	if (!pixelformat)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	if (desc->num_objects < 1 || desc->num_objects > 2 ||
+	    desc->num_objects > VIDEO_MAX_PLANES)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	if (desc->num_layers == 1) {
+		if (desc->layers[0].num_planes != 2)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		obj0 = desc->layers[0].object_index[0];
+		off0 = desc->layers[0].offset[0];
+		pitch0 = desc->layers[0].pitch[0];
+		obj1 = desc->layers[0].object_index[1];
+		off1 = desc->layers[0].offset[1];
+		pitch1 = desc->layers[0].pitch[1];
+	} else if (desc->num_layers == 2) {
+		if (desc->layers[0].num_planes != 1 ||
+		    desc->layers[1].num_planes != 1)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		obj0 = desc->layers[0].object_index[0];
+		off0 = desc->layers[0].offset[0];
+		pitch0 = desc->layers[0].pitch[0];
+		obj1 = desc->layers[1].object_index[0];
+		off1 = desc->layers[1].offset[0];
+		pitch1 = desc->layers[1].pitch[0];
+	} else {
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	}
+
+	if (obj0 >= desc->num_objects || obj1 >= desc->num_objects ||
+	    !pitch0 || !pitch1)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	for (unsigned int k = 0; k < desc->num_objects; k++) {
+		if (desc->objects[k].fd < 0 || !desc->objects[k].size ||
+		    !v4l2r_modifier_is_linear(desc->objects[k].drm_format_modifier))
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+	}
+	if (off0 >= desc->objects[obj0].size ||
+	    off1 >= desc->objects[obj1].size)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	backing = calloc(1, sizeof(*backing));
+	if (!backing)
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	for (unsigned int k = 0; k < VIDEO_MAX_PLANES; k++)
+		backing->dmabuf_fd[k] = -1;
+
+	for (unsigned int k = 0; k < desc->num_objects; k++) {
+		int fd = fcntl(desc->objects[k].fd, F_DUPFD_CLOEXEC, 0);
+
+		if (fd < 0) {
+			for (unsigned int j = 0; j < k; j++)
+				close(backing->dmabuf_fd[j]);
+			free(backing);
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+		backing->dmabuf_fd[k] = fd;
+		backing->plane_size[k] = desc->objects[k].size;
+	}
+
+	backing->imported = true;
+	backing->pixelformat = pixelformat;
+	backing->width = desc->width ? desc->width : width;
+	backing->height = desc->height ? desc->height : height;
+	backing->pitch = pitch0;
+	backing->plane_pitch[0] = pitch0;
+	backing->plane_pitch[1] = pitch1;
+	backing->plane_offset[0] = off0;
+	backing->plane_offset[1] = off1;
+	backing->plane_obj[0] = obj0;
+	backing->plane_obj[1] = obj1;
+	backing->drm_modifier = desc->objects[obj0].drm_format_modifier;
+	backing->nb_planes = desc->num_objects;
+
+	surface->backing = backing;
+	surface->fourcc = pixelformat == V4L2_PIX_FMT_NV12 ?
+			  VA_FOURCC_NV12 : VA_FOURCC_P010;
+	return VA_STATUS_SUCCESS;
+}
+
+static VAStatus surface_import_prime(struct v4l2r_surface *surface,
+				     const VASurfaceAttribExternalBuffers *ext,
+				     unsigned int surf_idx,
+				     unsigned int num_surfaces,
+				     unsigned int width, unsigned int height)
+{
+	struct v4l2r_surface_backing *backing;
+	uint32_t pixelformat = fourcc_to_v4l2_raw(ext->pixel_format);
+	unsigned int nb_objs, obj0, obj1;
+	int src_fds[2] = { -1, -1 };
+
+	if (!pixelformat)
+		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+	if (!ext->buffers || !ext->num_buffers || ext->num_planes != 2 ||
+	    !ext->pitches[0] || !ext->pitches[1] || !ext->data_size)
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	if (num_surfaces == 1 && ext->num_buffers == 2) {
+		nb_objs = 2;
+		obj0 = 0;
+		obj1 = 1;
+		src_fds[0] = (int)ext->buffers[0];
+		src_fds[1] = (int)ext->buffers[1];
+	} else if (surf_idx < ext->num_buffers) {
+		nb_objs = 1;
+		obj0 = 0;
+		obj1 = 0;
+		src_fds[0] = (int)ext->buffers[surf_idx];
+	} else {
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+	}
+
+	uint32_t obj_size[2] = { 0, 0 };
+
+	for (unsigned int k = 0; k < nb_objs; k++) {
+		if (src_fds[k] < 0)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		if (nb_objs == 2) {
+			off_t sz = lseek(src_fds[k], 0, SEEK_END);
+
+			if (sz <= 0 || (uint64_t)sz > UINT32_MAX)
+				return VA_STATUS_ERROR_INVALID_PARAMETER;
+			(void)lseek(src_fds[k], 0, SEEK_SET);
+			obj_size[k] = (uint32_t)sz;
+		} else {
+			obj_size[k] = ext->data_size;
+		}
+	}
+	if (ext->offsets[0] >= obj_size[obj0] ||
+	    ext->offsets[1] >= obj_size[obj1])
+		return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	backing = calloc(1, sizeof(*backing));
+	if (!backing)
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	for (unsigned int k = 0; k < VIDEO_MAX_PLANES; k++)
+		backing->dmabuf_fd[k] = -1;
+
+	for (unsigned int k = 0; k < nb_objs; k++) {
+		int fd = fcntl(src_fds[k], F_DUPFD_CLOEXEC, 0);
+
+		if (fd < 0) {
+			for (unsigned int j = 0; j < k; j++)
+				close(backing->dmabuf_fd[j]);
+			free(backing);
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+		backing->dmabuf_fd[k] = fd;
+		backing->plane_size[k] = obj_size[k];
+	}
+
+	backing->imported = true;
+	backing->pixelformat = pixelformat;
+	backing->width = ext->width ? ext->width : width;
+	backing->height = ext->height ? ext->height : height;
+	backing->pitch = ext->pitches[0];
+	backing->plane_pitch[0] = ext->pitches[0];
+	backing->plane_pitch[1] = ext->pitches[1];
+	backing->plane_offset[0] = ext->offsets[0];
+	backing->plane_offset[1] = ext->offsets[1];
+	backing->plane_obj[0] = obj0;
+	backing->plane_obj[1] = obj1;
+	backing->drm_modifier = DRM_FORMAT_MOD_LINEAR;
+	backing->nb_planes = nb_objs;
+
+	surface->backing = backing;
+	surface->fourcc = pixelformat == V4L2_PIX_FMT_NV12 ?
+			  VA_FOURCC_NV12 : VA_FOURCC_P010;
+	return VA_STATUS_SUCCESS;
+}
+
 VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 			       unsigned int width, unsigned int height,
 			       VASurfaceID *surfaces, unsigned int num_surfaces,
@@ -34,6 +235,10 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 	V4L2R_OVERLAP_UNLOCKED();
 	struct v4l2r_driver *drv = v4l2r_driver(va_ctx);
 	uint32_t fourcc = 0;
+	uint32_t mem_type = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
+	unsigned int usage_hint = 0;
+	void *ext_desc = NULL;
+	VAStatus status = VA_STATUS_ERROR_ALLOCATION_FAILED;
 	unsigned int i;
 
 	if (!width || !height || width > 65536 || height > 65536 ||
@@ -41,14 +246,47 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	for (i = 0; i < num_attribs; i++) {
-		if (attrib_list[i].type == VASurfaceAttribPixelFormat &&
-		    (attrib_list[i].flags & VA_SURFACE_ATTRIB_SETTABLE)) {
+		if (!(attrib_list[i].flags & VA_SURFACE_ATTRIB_SETTABLE))
+			continue;
+
+		switch (attrib_list[i].type) {
+		case VASurfaceAttribPixelFormat:
 			if (attrib_list[i].value.type != VAGenericValueTypeInteger)
 				return VA_STATUS_ERROR_INVALID_PARAMETER;
 			fourcc = attrib_list[i].value.value.i;
 			if (fourcc != VA_FOURCC_NV12 && fourcc != VA_FOURCC_P010)
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+			break;
+		case VASurfaceAttribMemoryType:
+			if (attrib_list[i].value.type != VAGenericValueTypeInteger)
+				return VA_STATUS_ERROR_INVALID_PARAMETER;
+			mem_type = (uint32_t)attrib_list[i].value.value.i;
+			if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_VA &&
+			    mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 &&
+			    mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME)
+				return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+			break;
+		case VASurfaceAttribExternalBufferDescriptor:
+			if (attrib_list[i].value.type != VAGenericValueTypePointer)
+				return VA_STATUS_ERROR_INVALID_PARAMETER;
+			ext_desc = attrib_list[i].value.value.p;
+			break;
+		case VASurfaceAttribUsageHint:
+			if (attrib_list[i].value.type != VAGenericValueTypeInteger)
+				return VA_STATUS_ERROR_INVALID_PARAMETER;
+			usage_hint = (unsigned int)attrib_list[i].value.value.i;
+			break;
+		default:
+			break;
 		}
+	}
+
+	if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_VA) {
+		if (!ext_desc)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 &&
+		    num_surfaces > 1)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
 	}
 
 	for (i = 0; i < num_surfaces; i++) {
@@ -59,16 +297,40 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 		id = v4l2r_handles_alloc(&drv->surfaces, sizeof(*surface));
 		surface = V4L2R_SURFACE(drv, id);
 		pthread_mutex_unlock(&drv->mutex);
-		if (!surface)
+		if (!surface) {
+			status = VA_STATUS_ERROR_ALLOCATION_FAILED;
 			goto fail;
+		}
 
 		surface->id = id;
 		surface->width = width;
 		surface->height = height;
 		surface->rt_format = format;
 		surface->fourcc = fourcc;
+		surface->usage_hint = usage_hint;
 		surface->capture_index = -1;
 		surface->status = VASurfaceReady;
+
+		if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
+			status = surface_import_prime2(surface, ext_desc,
+						       width, height);
+			if (status != VA_STATUS_SUCCESS) {
+				pthread_mutex_lock(&drv->mutex);
+				v4l2r_handles_free(&drv->surfaces, id);
+				pthread_mutex_unlock(&drv->mutex);
+				goto fail;
+			}
+		} else if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) {
+			status = surface_import_prime(surface, ext_desc, i,
+						      num_surfaces,
+						      width, height);
+			if (status != VA_STATUS_SUCCESS) {
+				pthread_mutex_lock(&drv->mutex);
+				v4l2r_handles_free(&drv->surfaces, id);
+				pthread_mutex_unlock(&drv->mutex);
+				goto fail;
+			}
+		}
 
 		surfaces[i] = id;
 	}
@@ -76,11 +338,16 @@ VAStatus v4l2r_CreateSurfaces2(VADriverContextP va_ctx, unsigned int format,
 	return VA_STATUS_SUCCESS;
 
 fail:
-	pthread_mutex_lock(&drv->mutex);
-	while (i--)
+	while (i--) {
+		struct v4l2r_surface *s = V4L2R_SURFACE_GET(drv, surfaces[i]);
+
+		if (s)
+			v4l2r_surface_free_backing(s);
+		pthread_mutex_lock(&drv->mutex);
 		v4l2r_handles_free(&drv->surfaces, surfaces[i]);
-	pthread_mutex_unlock(&drv->mutex);
-	return VA_STATUS_ERROR_ALLOCATION_FAILED;
+		pthread_mutex_unlock(&drv->mutex);
+	}
+	return status;
 }
 
 VAStatus v4l2r_CreateSurfaces(VADriverContextP va_ctx, int width, int height,
@@ -119,6 +386,11 @@ VAStatus v4l2r_DestroySurfaces(VADriverContextP va_ctx, VASurfaceID *surface_lis
 		while (surface && (ctx = v4l2r_handles_next(&drv->contexts, &iter, NULL))) {
 			if (ctx->in_picture && ctx->vpp && ctx->vpp->have_params &&
 			    ctx->vpp->src_surface == surface) {
+				vpp_busy = true;
+				break;
+			}
+			if (ctx->in_picture && ctx->enc &&
+			    ctx->enc->src_surface == surface) {
 				vpp_busy = true;
 				break;
 			}
@@ -248,35 +520,56 @@ VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config
 	if (status != VA_STATUS_SUCCESS)
 		return status;
 
-	attrib_list[i].type = VASurfaceAttribPixelFormat;
-	attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
-	attrib_list[i].value.type = VAGenericValueTypeInteger;
-	attrib_list[i].value.value.i = VA_FOURCC_NV12;
-	i++;
+	if (cfg->entrypoint == VAEntrypointEncSlice) {
+		attrib_list[i].type = VASurfaceAttribPixelFormat;
+		attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE |
+				       VA_SURFACE_ATTRIB_SETTABLE;
+		attrib_list[i].value.type = VAGenericValueTypeInteger;
+		attrib_list[i].value.value.i =
+			cfg->profile == VAProfileHEVCMain10 ?
+			VA_FOURCC_P010 : VA_FOURCC_NV12;
+		i++;
 
-	/*
-	 * With a format converter available, 10-bit configs hand out NV12
-	 * surfaces (decoders here produce packed NV15, which the converter
-	 * turns into NV12 in hardware; nothing can display NV15 directly).
-	 * Advertising P010 alongside would make FFmpeg pick it as the exact
-	 * match and bypass the converter, landing on the slow CPU readback
-	 * path, so it is only offered when no converter exists.
-	 */
-	if ((cfg->rt_format & VA_RT_FORMAT_YUV420_10) &&
-	    !v4l2r_tenbit_via_converter(drv)) {
+		attrib_list[i].type = VASurfaceAttribMemoryType;
+		attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE |
+				       VA_SURFACE_ATTRIB_SETTABLE;
+		attrib_list[i].value.type = VAGenericValueTypeInteger;
+		attrib_list[i].value.value.i =
+			VA_SURFACE_ATTRIB_MEM_TYPE_VA |
+			VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 |
+			VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
+		i++;
+	} else {
 		attrib_list[i].type = VASurfaceAttribPixelFormat;
 		attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
 		attrib_list[i].value.type = VAGenericValueTypeInteger;
-		attrib_list[i].value.value.i = VA_FOURCC_P010;
+		attrib_list[i].value.value.i = VA_FOURCC_NV12;
+		i++;
+
+		/*
+		 * With a format converter available, 10-bit configs hand out NV12
+		 * surfaces (decoders here produce packed NV15, which the converter
+		 * turns into NV12 in hardware; nothing can display NV15 directly).
+		 * Advertising P010 alongside would make FFmpeg pick it as the exact
+		 * match and bypass the converter, landing on the slow CPU readback
+		 * path, so it is only offered when no converter exists.
+		 */
+		if ((cfg->rt_format & VA_RT_FORMAT_YUV420_10) &&
+		    !v4l2r_tenbit_via_converter(drv)) {
+			attrib_list[i].type = VASurfaceAttribPixelFormat;
+			attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
+			attrib_list[i].value.type = VAGenericValueTypeInteger;
+			attrib_list[i].value.value.i = VA_FOURCC_P010;
+			i++;
+		}
+
+		attrib_list[i].type = VASurfaceAttribMemoryType;
+		attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
+		attrib_list[i].value.type = VAGenericValueTypeInteger;
+		attrib_list[i].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA |
+					       VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
 		i++;
 	}
-
-	attrib_list[i].type = VASurfaceAttribMemoryType;
-	attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
-	attrib_list[i].value.type = VAGenericValueTypeInteger;
-	attrib_list[i].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA |
-				       VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
-	i++;
 
 	attrib_list[i].type = VASurfaceAttribMinWidth;
 	attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE;
@@ -301,6 +594,15 @@ VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config
 	attrib_list[i].value.type = VAGenericValueTypeInteger;
 	attrib_list[i].value.value.i = dimensions.max_height;
 	i++;
+
+	if (cfg->entrypoint == VAEntrypointEncSlice) {
+		attrib_list[i].type = VASurfaceAttribUsageHint;
+		attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE |
+				       VA_SURFACE_ATTRIB_SETTABLE;
+		attrib_list[i].value.type = VAGenericValueTypeInteger;
+		attrib_list[i].value.value.i = VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER;
+		i++;
+	}
 
 	*num_attribs = i;
 	return VA_STATUS_SUCCESS;
@@ -544,26 +846,11 @@ bool v4l2r_tenbit_via_converter(struct v4l2r_driver *drv)
 	return !drv->p010_native;
 }
 
-/*
- * Allocate dma-buf backing for a surface that is not bound to a decode
- * context, using the CAPTURE queue of one of the enumerated decoders on
- * a throwaway file descriptor. Each open of a mem2mem device is its own
- * instance, and the exported dma-bufs keep the memory alive after close.
- */
-static VAStatus backing_alloc(struct v4l2r_driver *drv,
-			      struct v4l2r_surface *surface,
-			      uint32_t width, uint32_t height,
-			      uint32_t pixelformat)
+static bool backing_alloc_decoders(struct v4l2r_driver *drv,
+				   struct v4l2r_surface_backing *backing,
+				   uint32_t width, uint32_t height,
+				   uint32_t pixelformat, bool *saw_enomem)
 {
-	struct v4l2r_surface_backing *backing;
-	bool saw_enomem = false;
-
-	backing = calloc(1, sizeof(*backing));
-	if (!backing)
-		return VA_STATUS_ERROR_ALLOCATION_FAILED;
-	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
-		backing->dmabuf_fd[i] = -1;
-
 	/* Try each enumerated decoder until one produces the layout. */
 	for (unsigned int n = 0; n < drv->nb_decoders; n++) {
 		struct v4l2_capability capability = {0};
@@ -710,7 +997,7 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 		 * ALLOCATION_FAILED. */
 		if (ioctl(fd, VIDIOC_CREATE_BUFS, &buffers) < 0) {
 			if (errno == ENOMEM)
-				saw_enomem = true;
+				*saw_enomem = true;
 			goto next;
 		}
 
@@ -753,12 +1040,191 @@ static VAStatus backing_alloc(struct v4l2r_driver *drv,
 
 		backing->pixelformat = pixelformat;
 		close(fd);
-
-		surface->backing = backing;
-		return VA_STATUS_SUCCESS;
+		return true;
 
 next:
 		close(fd);
+	}
+
+	return false;
+}
+
+static bool backing_alloc_encoders(struct v4l2r_driver *drv,
+				   struct v4l2r_surface_backing *backing,
+				   uint32_t width, uint32_t height,
+				   uint32_t pixelformat, bool *saw_enomem)
+{
+	/* Allocate standalone raw backing from an encoder OUTPUT queue. */
+	for (unsigned int n = 0; n < drv->nb_encoders; n++) {
+		const struct v4l2r_encoder *enc = &drv->encoders[n];
+		struct v4l2_requestbuffers req = {0};
+		struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+		struct v4l2_buffer buffer = {0};
+		struct v4l2_format cap_fmt = {0}, out_fmt = {0};
+		uint32_t coded = 0;
+		bool mplane = enc->mplane;
+		int fd;
+
+#if HAVE_V4L2_PIX_FMT_P010 && defined(V4L2_PIX_FMT_HEVC)
+		if (pixelformat == V4L2_PIX_FMT_P010) {
+			if (!enc->hevc || !enc->hevc_10bit)
+				continue;
+			coded = V4L2_PIX_FMT_HEVC;
+		} else
+#endif
+		if (enc->h264) {
+			coded = V4L2_PIX_FMT_H264;
+#ifdef V4L2_PIX_FMT_HEVC
+		} else if (enc->hevc) {
+			coded = V4L2_PIX_FMT_HEVC;
+#endif
+		} else {
+			continue;
+		}
+
+		fd = open(enc->video_path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+
+		cap_fmt.type = mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE :
+					V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		out_fmt.type = mplane ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
+					V4L2_BUF_TYPE_VIDEO_OUTPUT;
+		if (mplane) {
+			cap_fmt.fmt.pix_mp.width = width;
+			cap_fmt.fmt.pix_mp.height = height;
+			cap_fmt.fmt.pix_mp.pixelformat = coded;
+			cap_fmt.fmt.pix_mp.num_planes = 1;
+			out_fmt.fmt.pix_mp.width = width;
+			out_fmt.fmt.pix_mp.height = height;
+			out_fmt.fmt.pix_mp.pixelformat = pixelformat;
+			out_fmt.fmt.pix_mp.num_planes = 1;
+		} else {
+			cap_fmt.fmt.pix.width = width;
+			cap_fmt.fmt.pix.height = height;
+			cap_fmt.fmt.pix.pixelformat = coded;
+			out_fmt.fmt.pix.width = width;
+			out_fmt.fmt.pix.height = height;
+			out_fmt.fmt.pix.pixelformat = pixelformat;
+		}
+
+		if (ioctl(fd, VIDIOC_S_FMT, &cap_fmt) < 0 ||
+		    ioctl(fd, VIDIOC_S_FMT, &out_fmt) < 0)
+			goto enc_next;
+
+		if (v4l2r_format_pixelformat(&out_fmt) != pixelformat ||
+		    v4l2r_format_width(&out_fmt) < width ||
+		    v4l2r_format_height(&out_fmt) < height)
+			goto enc_next;
+
+		backing->width = v4l2r_format_width(&out_fmt);
+		backing->height = v4l2r_format_height(&out_fmt);
+		backing->pitch = v4l2r_format_bytesperline(&out_fmt);
+
+		req.count = 1;
+		req.type = out_fmt.type;
+		req.memory = V4L2_MEMORY_MMAP;
+		if (ioctl(fd, VIDIOC_REQBUFS, &req) < 0 || !req.count) {
+			if (errno == ENOMEM)
+				*saw_enomem = true;
+			goto enc_next;
+		}
+
+		buffer.type = out_fmt.type;
+		buffer.memory = V4L2_MEMORY_MMAP;
+		buffer.index = 0;
+		if (mplane) {
+			buffer.length = VIDEO_MAX_PLANES;
+			buffer.m.planes = planes;
+		}
+		if (ioctl(fd, VIDIOC_QUERYBUF, &buffer) < 0)
+			goto enc_next;
+
+		if (mplane) {
+			backing->nb_planes = buffer.length;
+			for (unsigned int i = 0; i < buffer.length; i++)
+				backing->plane_size[i] = buffer.m.planes[i].length;
+		} else {
+			backing->nb_planes = 1;
+			backing->plane_size[0] = buffer.length;
+		}
+
+		for (unsigned int i = 0; i < backing->nb_planes; i++) {
+			struct v4l2_exportbuffer exportbuffer = {
+				.type = out_fmt.type,
+				.index = 0,
+				.plane = i,
+				.flags = O_RDWR | O_CLOEXEC,
+			};
+
+			if (ioctl(fd, VIDIOC_EXPBUF, &exportbuffer) < 0) {
+				for (unsigned int j = 0; j < i; j++) {
+					close(backing->dmabuf_fd[j]);
+					backing->dmabuf_fd[j] = -1;
+				}
+				goto enc_next;
+			}
+			backing->dmabuf_fd[i] = exportbuffer.fd;
+		}
+
+		backing->pixelformat = pixelformat;
+		close(fd);
+		return true;
+
+enc_next:
+		close(fd);
+	}
+
+	return false;
+}
+
+/*
+ * Allocate dma-buf backing for a surface that is not bound to a decode
+ * context, using the CAPTURE queue of one of the enumerated decoders (or an
+ * encoder OUTPUT queue when hinted for encode-only use or when no decoder
+ * handles the layout) on a throwaway file descriptor. Each open of a mem2mem
+ * device is its own instance, and the exported dma-bufs keep the memory alive
+ * after close.
+ */
+static VAStatus backing_alloc(struct v4l2r_driver *drv,
+			      struct v4l2r_surface *surface,
+			      uint32_t width, uint32_t height,
+			      uint32_t pixelformat)
+{
+	struct v4l2r_surface_backing *backing;
+	bool prefer_encoder =
+		(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER) &&
+		!(surface->usage_hint & VA_SURFACE_ATTRIB_USAGE_HINT_DECODER);
+	bool saw_enomem = false;
+
+	backing = calloc(1, sizeof(*backing));
+	if (!backing)
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
+	for (unsigned int i = 0; i < VIDEO_MAX_PLANES; i++)
+		backing->dmabuf_fd[i] = -1;
+
+	if (prefer_encoder) {
+		v4l2r_ensure_encoders(drv);
+		if (backing_alloc_encoders(drv, backing, width, height,
+					   pixelformat, &saw_enomem)) {
+			surface->backing = backing;
+			return VA_STATUS_SUCCESS;
+		}
+	}
+
+	if (backing_alloc_decoders(drv, backing, width, height,
+				   pixelformat, &saw_enomem)) {
+		surface->backing = backing;
+		return VA_STATUS_SUCCESS;
+	}
+
+	if (!prefer_encoder) {
+		v4l2r_ensure_encoders(drv);
+		if (backing_alloc_encoders(drv, backing, width, height,
+					   pixelformat, &saw_enomem)) {
+			surface->backing = backing;
+			return VA_STATUS_SUCCESS;
+		}
 	}
 
 	free(backing);
@@ -898,6 +1364,7 @@ VAStatus v4l2r_surface_capture_view(struct v4l2r_surface *surface,
 	view->width = v4l2r_format_width(format);
 	view->height = v4l2r_format_height(format);
 	view->pitch = v4l2r_format_bytesperline(format);
+	view->drm_modifier = view->info->drm_modifier;
 	view->nb_planes = capture->nb_planes;
 
 	if (v4l2r_export_capture_dmabufs(ctx, capture,
@@ -973,6 +1440,17 @@ VAStatus v4l2r_surface_view(struct v4l2r_driver *drv,
 	view->width = surface->backing->width;
 	view->height = surface->backing->height;
 	view->pitch = surface->backing->pitch;
+	view->drm_modifier = surface->backing->imported ?
+			     surface->backing->drm_modifier :
+			     view->info->drm_modifier;
+	if (surface->backing->imported) {
+		view->has_layout = true;
+		for (unsigned int i = 0; i < 2; i++) {
+			view->plane_pitch[i] = surface->backing->plane_pitch[i];
+			view->plane_offset[i] = surface->backing->plane_offset[i];
+			view->plane_obj[i] = surface->backing->plane_obj[i];
+		}
+	}
 	view->nb_planes = surface->backing->nb_planes;
 
 	for (unsigned int i = 0; i < surface->backing->nb_planes; i++) {
@@ -1012,10 +1490,11 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
 	uint32_t pitch = view->pitch;
 	uint32_t pixelformat __attribute__((unused)) = view->pixelformat;
 	uint64_t modifier;
-	uint32_t offset1, pitch1;
+	uint32_t offset0 = 0, offset1, pitch1;
+	unsigned int obj0 = 0, obj1 = view->nb_planes > 1 ? 1 : 0;
 	bool two_planes;
 
-	modifier = info->drm_modifier;
+	modifier = view->has_layout ? view->drm_modifier : info->drm_modifier;
 
 	memset(desc, 0, sizeof(*desc));
 	desc->fourcc = info->drm_format;
@@ -1039,8 +1518,24 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
 	 * luma and chroma planes. */
 	two_planes = (modifier >> 56) != DRM_FORMAT_MOD_VENDOR_ARM;
 
-	offset1 = pitch * height;
-	pitch1 = pitch;
+	if (view->has_layout) {
+		obj0 = view->plane_obj[0];
+		offset0 = view->plane_offset[0];
+		pitch = view->plane_pitch[0];
+		obj1 = view->plane_obj[1];
+		offset1 = view->plane_offset[1];
+		pitch1 = view->plane_pitch[1];
+	} else {
+		uint64_t uv_off = (uint64_t)pitch * height;
+
+		if (uv_off > UINT32_MAX) {
+			for (unsigned int i = 0; i < desc->num_objects; i++)
+				close(desc->objects[i].fd);
+			return VA_STATUS_ERROR_OPERATION_FAILED;
+		}
+		offset1 = (uint32_t)uv_off;
+		pitch1 = pitch;
+	}
 
 #if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
 	if (pixelformat == V4L2_PIX_FMT_NV12MT_COL128 ||
@@ -1076,12 +1571,12 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
 		desc->num_layers = 2;
 		desc->layers[0].drm_format = p010 ? DRM_FORMAT_R16 : DRM_FORMAT_R8;
 		desc->layers[0].num_planes = 1;
-		desc->layers[0].object_index[0] = 0;
-		desc->layers[0].offset[0] = 0;
+		desc->layers[0].object_index[0] = obj0;
+		desc->layers[0].offset[0] = offset0;
 		desc->layers[0].pitch[0] = pitch;
 		desc->layers[1].drm_format = p010 ? DRM_FORMAT_GR1616 : DRM_FORMAT_GR88;
 		desc->layers[1].num_planes = 1;
-		desc->layers[1].object_index[0] = 0;
+		desc->layers[1].object_index[0] = obj1;
 		desc->layers[1].offset[0] = offset1;
 		desc->layers[1].pitch[0] = pitch1;
 
@@ -1091,12 +1586,13 @@ static VAStatus fill_prime_descriptor(const struct v4l2r_frame_view *view,
 	desc->num_layers = 1;
 	desc->layers[0].drm_format = info->drm_format;
 	desc->layers[0].num_planes = two_planes ? 2 : 1;
-	desc->layers[0].object_index[0] = 0;
-	desc->layers[0].offset[0] = 0;
+	desc->layers[0].object_index[0] = obj0;
+	desc->layers[0].offset[0] = offset0;
 	desc->layers[0].pitch[0] = pitch;
 	if (two_planes) {
-		desc->layers[0].object_index[1] = view->nb_planes > 1 ? 1 : 0;
-		desc->layers[0].offset[1] = view->nb_planes > 1 ? 0 : offset1;
+		desc->layers[0].object_index[1] = obj1;
+		desc->layers[0].offset[1] = view->has_layout ? offset1 :
+					    (view->nb_planes > 1 ? 0 : offset1);
 		desc->layers[0].pitch[1] = pitch1;
 	}
 
