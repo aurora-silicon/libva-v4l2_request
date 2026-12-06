@@ -54,6 +54,12 @@
 #include <va/va_enc_hevc.h>
 #include <va/va_str.h>
 
+/* Linux 5.11 renamed the MPEG control class to the codec class; the value
+ * is unchanged, so older UAPI headers use the old name. */
+#ifndef V4L2_CTRL_CLASS_CODEC
+#define V4L2_CTRL_CLASS_CODEC V4L2_CTRL_CLASS_MPEG
+#endif
+
 /* Apple AVE private control (drivers/media/platform/apple/ave/ave.h). */
 #ifndef V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED
 #define V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED (V4L2_CTRL_CLASS_CODEC | 0x1200)
@@ -679,6 +685,7 @@ VAStatus v4l2r_enc_get_config_attributes(struct v4l2r_driver *drv,
 		case VAConfigAttribMaxPictureHeight:
 			attrib_list[i].value = dims.max_height;
 			break;
+#if HAVE_VA_ENC_HEVC_FEATURES
 		case VAConfigAttribEncHEVCFeatures:
 			if (profile_is_hevc(profile)) {
 				VAConfigAttribValEncHEVCFeatures f = {0};
@@ -713,6 +720,7 @@ VAStatus v4l2r_enc_get_config_attributes(struct v4l2r_driver *drv,
 				attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
 			}
 			break;
+#endif
 		default:
 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
 			break;
@@ -752,9 +760,14 @@ static int32_t map_h264_level(uint8_t level_idc)
 	case 42: return V4L2_MPEG_VIDEO_H264_LEVEL_4_2;
 	case 50: return V4L2_MPEG_VIDEO_H264_LEVEL_5_0;
 	case 51: return V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
+#if HAVE_V4L2_MPEG_VIDEO_H264_LEVEL_5_2
 	case 52: return V4L2_MPEG_VIDEO_H264_LEVEL_5_2;
+#define V4L2R_ENC_H264_LEVEL_MAX	V4L2_MPEG_VIDEO_H264_LEVEL_5_2
+#else
+#define V4L2R_ENC_H264_LEVEL_MAX	V4L2_MPEG_VIDEO_H264_LEVEL_5_1
+#endif
 	default:
-		return level_idc > 52 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_2 :
+		return level_idc > 51 ? V4L2R_ENC_H264_LEVEL_MAX :
 					V4L2_MPEG_VIDEO_H264_LEVEL_1_0;
 	}
 }

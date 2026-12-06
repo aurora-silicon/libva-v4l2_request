@@ -93,6 +93,23 @@ if not have_p010
   codec_report += 'p010 capture format: not available (V4L2_PIX_FMT_P010 missing, first in Linux 6.0)'
 endif
 
+# The stateful encoder (encode.c) reports the HEVC encode feature and block
+# size attributes, which libva added in 2.13 (VA-API 1.13); with an older
+# libva they are left out of vaGetConfigAttributes, as for an unknown type.
+have_va_hevc_enc_features = cc.compiles('#include <va/va.h>\nint i = VAConfigAttribEncHEVCFeatures;',
+                                        dependencies: libva_dep,
+                                        name: 'libva provides the HEVC encode feature attributes')
+conf.set10('HAVE_VA_ENC_HEVC_FEATURES', have_va_hevc_enc_features)
+if not have_va_hevc_enc_features
+  codec_report += 'hevc encode feature attributes: not available (VAConfigAttribEncHEVCFeatures missing, first in libva 2.13)'
+endif
+
+# H.264 level 5.2 arrived in the V4L2 encoder controls after the rest of the
+# level enumeration; without it the encoder caps the level at 5.1.
+have_h264_level_5_2 = cc.compiles('#include <linux/videodev2.h>\nint i = V4L2_MPEG_VIDEO_H264_LEVEL_5_2;',
+                                  name: 'kernel provides H.264 encoder level 5.2')
+conf.set10('HAVE_V4L2_MPEG_VIDEO_H264_LEVEL_5_2', have_h264_level_5_2)
+
 conf.set10('HAVE_HEVC_DECODE_PARAMS_NUM_DELTA_POCS',
            cc.has_member('struct v4l2_ctrl_hevc_decode_params',
                          'num_delta_pocs_of_ref_rps_idx',
