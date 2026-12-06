@@ -110,6 +110,16 @@ have_h264_level_5_2 = cc.compiles('#include <linux/videodev2.h>\nint i = V4L2_MP
                                   name: 'kernel provides H.264 encoder level 5.2')
 conf.set10('HAVE_V4L2_MPEG_VIDEO_H264_LEVEL_5_2', have_h264_level_5_2)
 
+# The offline Apple AVE encode suite (tests/ave-encode.c) emulates an encoder
+# that takes P010 and constant-quality rate control and reports the HEVC
+# encode attributes, so it needs those UAPIs and libva 2.13.
+have_ave_offline_suite = (have_p010 and have_va_hevc_enc_features and have_h264_level_5_2 and
+  cc.compiles('''#include <linux/videodev2.h>
+int class = V4L2_CTRL_CLASS_CODEC;
+int mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
+int cq = V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY;''',
+              name: 'kernel provides the encoder controls the AVE encode suite emulates'))
+
 conf.set10('HAVE_HEVC_DECODE_PARAMS_NUM_DELTA_POCS',
            cc.has_member('struct v4l2_ctrl_hevc_decode_params',
                          'num_delta_pocs_of_ref_rps_idx',
