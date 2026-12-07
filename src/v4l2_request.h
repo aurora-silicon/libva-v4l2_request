@@ -396,6 +396,8 @@ struct v4l2r_picture {
 	 * as the codec resolves reference timestamps. Used to mark those
 	 * buffers as needed until this frame completes. */
 	uint64_t ref_mask;
+	/* True once the final slice/frame of this picture has been queued. */
+	bool submitted;
 };
 
 struct v4l2r_buffer {

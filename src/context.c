@@ -1834,8 +1834,25 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 		ctx->enc->coded_buf_id = VA_INVALID_ID;
 	}
 
+	struct v4l2r_surface *target = ctx->pic.target;
+	bool submitted = ctx->pic.submitted;
 	ctx->in_picture = false;
 	ctx->pic = (struct v4l2r_picture){0};
+
+	/*
+	 * DMABUF-mode CAPTURE decodes directly into memory the client
+	 * already exported and imported into its GPU (e.g. Chromium).
+	 * V4L2 stateless decoders attach no implicit write fence to
+	 * imported CAPTURE dma-bufs, and such clients may sample the
+	 * surface right after vaEndPicture() without calling
+	 * vaSyncSurface(). Wait for the target CAPTURE buffer here once
+	 * this picture was actually submitted, so the GPU never reads
+	 * stale pixels while deferred pictures keep their flush path.
+	 */
+	if (status == VA_STATUS_SUCCESS && submitted && !ctx->vpp &&
+	    ctx->capture_memory == V4L2_MEMORY_DMABUF &&
+	    target && target->capture_index >= 0)
+		status = v4l2r_sync_capture(ctx, target->capture_index);
 
 	return status;
 }

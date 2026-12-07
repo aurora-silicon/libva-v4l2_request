@@ -1061,6 +1061,10 @@ static VAStatus av1_submit_pending(struct v4l2r_context *ctx, uint8_t refresh)
 	ctx->pic = codec->pend_pic;
 	status = v4l2r_decode(ctx, controls, count, true, true);
 	av1_trace_pending(ctx, status);
+	if (status == VA_STATUS_SUCCESS && ctx->pic.submitted &&
+	    saved.target == codec->pend_pic.target &&
+	    saved.output == codec->pend_pic.output)
+		saved.submitted = true;
 	ctx->pic = saved;
 
 	return status;
