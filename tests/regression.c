@@ -22,7 +22,7 @@ static struct VADriverContext va;
 static struct v4l2r_surface *surface;
 static VASurfaceID sid;
 static int capture_available, capture_flags, poll_ready = 1, queued;
-static int output_available, output_index, poll_video_in_timeout;
+static int output_available, output_index, capture_index;
 static short poll_extra;
 static unsigned char pixels[64 * 6];
 static VAStatus failed_flush(struct v4l2r_context *context, struct v4l2r_surface *target)
@@ -33,16 +33,10 @@ static VAStatus failed_flush(struct v4l2r_context *context, struct v4l2r_surface
 
 static VAStatus submit_target(struct v4l2r_context *context)
 {
-    static unsigned char bitstream[64];
+    static unsigned char bitstream[V4L2R_OUTPUT_BUFFERS][64];
 
-    context->pic.output->addr = bitstream;
+    context->pic.output->addr = bitstream[context->pic.output->index];
     return v4l2r_decode(context, NULL, 0, true, true);
-}
-
-static VAStatus defer_target(struct v4l2r_context *context)
-{
-    context->pic.target->status = VASurfaceRendering;
-    return VA_STATUS_SUCCESS;
 }
 
 int __wrap_ioctl(int fd, unsigned long request, ...)
@@ -67,7 +61,7 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
             return -1;
         }
         capture_available = 0;
-        b->index = 0;
+        b->index = capture_index;
         b->flags = capture_flags;
         return 0;
     }
@@ -82,18 +76,9 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
     (void)timeout;
-    int ready = 0;
-    for (nfds_t i = 0; i < count; i++) {
-        if (!poll_ready || (poll_video_in_timeout &&
-                            fds[i].fd == ctx.video_fd &&
-                            (fds[i].events & POLLIN))) {
-            fds[i].revents = 0;
-        } else {
-            fds[i].revents = fds[i].events | poll_extra;
-            ready++;
-        }
-    }
-    return ready;
+    for (nfds_t i = 0; i < count; i++)
+        fds[i].revents = poll_ready ? fds[i].events | poll_extra : 0;
+    return poll_ready ? (int)count : 0;
 }
 
 /* Fortified glibc builds may call this instead of the public poll symbol. */
@@ -346,72 +331,73 @@ int main(int argc, char **argv)
         assert(v4l2r_DestroyImage(&va, derived.image_id) == VA_STATUS_SUCCESS);
         assert(v4l2r_DestroyImage(&va, copied.image_id) == VA_STATUS_SUCCESS);
         assert(table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
-    } else if (!strcmp(argv[1], "dmabuf-endpicture-sync")) {
+    } else if (!strcmp(argv[1], "dmabuf-endpicture-sync") ||
+               !strcmp(argv[1], "mmap-endpicture-sync")) {
+        struct VADriverVTable table = {0};
         struct v4l2r_codec codec = { .end_picture = submit_target };
         VAContextID cid = v4l2r_handles_alloc(&drv.contexts, sizeof(ctx));
         struct v4l2r_context *c = V4L2R_CONTEXT(&drv, cid);
+        VASurfaceID second_id;
+        VASurfaceStatus status;
+
+        v4l2r_lock_surface_api(&table);
         assert(c);
-        *c = ctx;
         assert(!pthread_mutex_init(&c->mutex, NULL));
         c->id = cid;
+        c->drv = &drv;
         c->codec = &codec;
-        for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
+        c->streaming = true;
+        c->video_fd = ctx.video_fd;
+        c->output_format = ctx.output_format;
+        c->capture_format = ctx.capture_format;
+        c->captures[0] = ctx.captures[0];
+        c->capture_memory = !strcmp(argv[1], "dmabuf-endpicture-sync") ?
+                            V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
+        for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++) {
             c->output[i].index = i;
+            c->output[i].request_fd = 103 + i;
+        }
         surface->ctx = c;
 
-        /* MMAP mode stays asynchronous at EndPicture. */
-        c->capture_memory = V4L2_MEMORY_MMAP;
-        capture_available = 1;
-        capture_flags = 0;
-        assert(v4l2r_BeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
-        assert(v4l2r_EndPicture(&va, cid) == VA_STATUS_SUCCESS);
-        assert(c->queued_capture == 1 && surface->status == VASurfaceRendering);
-        assert(v4l2r_SyncSurface(&va, sid) == VA_STATUS_SUCCESS);
-        assert(c->queued_capture == 0 && surface->status == VASurfaceReady);
+        assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420, 3, 3,
+                                   &second_id, 1, NULL, 0) == VA_STATUS_SUCCESS);
+        struct v4l2r_surface *second = V4L2R_SURFACE(&drv, second_id);
+        assert(second);
+        second->ctx = c;
+        second->capture_index = 1;
+        c->nb_captures = 2;
+        c->captures[1] = c->captures[0];
+        c->captures[1].surface = second;
+        c->captures[1].dmabuf_fd[0] = 102;
 
-        /* DMABUF mode waits for CAPTURE dequeue before EndPicture returns. */
-        c->capture_memory = V4L2_MEMORY_DMABUF;
-        capture_available = 1;
-        capture_flags = 0;
-        assert(v4l2r_BeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
-        assert(v4l2r_EndPicture(&va, cid) == VA_STATUS_SUCCESS);
-        assert(!c->in_picture && c->queued_capture == 0);
-        assert(surface->status == VASurfaceReady);
-        assert(surface->decode_status == VA_STATUS_SUCCESS);
+        /* Submit another surface before the first CAPTURE is readable. */
+        assert(table.vaBeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
+        assert(table.vaEndPicture(&va, cid) == VA_STATUS_SUCCESS);
+        assert(table.vaQuerySurfaceStatus(&va, sid, &status) == VA_STATUS_SUCCESS);
+        assert(status == VASurfaceRendering);
+        assert(table.vaBeginPicture(&va, cid, second_id) == VA_STATUS_SUCCESS);
+        assert(table.vaEndPicture(&va, cid) == VA_STATUS_SUCCESS);
+        assert(c->queued_capture == 3 && !c->failed);
 
-        /* Deferred picture in DMABUF mode must not dequeue an older frame. */
-        struct v4l2r_codec deferred = { .end_picture = defer_target };
-        c->codec = &deferred;
-        c->queued_capture = 1;
+        /* The client synchronizes each target before reading. */
         capture_available = 1;
-        capture_flags = 0;
-        assert(v4l2r_BeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
-        assert(v4l2r_EndPicture(&va, cid) == VA_STATUS_SUCCESS);
-        assert(c->queued_capture == 1 && surface->status == VASurfaceRendering);
-        assert(v4l2r_SyncSurface(&va, sid) == VA_STATUS_SUCCESS);
-        assert(c->queued_capture == 0 && surface->status == VASurfaceReady);
-        c->codec = &codec;
-
-        /* Hardware decode error on dequeue stays recorded without failing ctx. */
+        assert(table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
+        assert(surface->status == VASurfaceReady && c->queued_capture == 2);
+        assert(second->status == VASurfaceRendering);
+        capture_index = 1;
         capture_available = 1;
         capture_flags = V4L2_BUF_FLAG_ERROR;
-        assert(v4l2r_BeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
-        assert(v4l2r_EndPicture(&va, cid) == VA_STATUS_SUCCESS);
+        assert(table.vaSyncSurface(&va, second_id) == VA_STATUS_ERROR_DECODING_ERROR);
         assert(!c->failed && c->queued_capture == 0);
-        assert(surface->decode_status == VA_STATUS_ERROR_DECODING_ERROR);
-        assert(v4l2r_SyncSurface(&va, sid) == VA_STATUS_ERROR_DECODING_ERROR);
+        assert(table.vaSyncSurface(&va, sid) == VA_STATUS_SUCCESS);
 
-        /* Sync timeout fails the context and reports the error from EndPicture. */
-        output_available = 1;
-        output_index = 0;
-        capture_available = 0;
-        capture_flags = 0;
-        poll_video_in_timeout = 1;
-        assert(v4l2r_BeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
-        assert(v4l2r_EndPicture(&va, cid) == VA_STATUS_ERROR_OPERATION_FAILED);
-        assert(!c->in_picture && c->failed);
-        assert(surface->decode_status == VA_STATUS_ERROR_OPERATION_FAILED);
-        poll_video_in_timeout = 0;
+        /* A timeout is reported by the reader, after a successful submit. */
+        assert(table.vaBeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
+        assert(table.vaEndPicture(&va, cid) == VA_STATUS_SUCCESS);
+        assert(!c->in_picture && !c->failed && c->queued_capture == 1);
+        poll_ready = 0;
+        assert(table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
+        assert(c->failed && surface->decode_status == VA_STATUS_ERROR_OPERATION_FAILED);
         pthread_mutex_destroy(&c->mutex);
     } else {
         abort();

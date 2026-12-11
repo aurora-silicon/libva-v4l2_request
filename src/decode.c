@@ -539,7 +539,6 @@ VAStatus v4l2r_picture_begin(struct v4l2r_context *ctx,
 	ctx->pic.output = output;
 	ctx->pic.target = target;
 	ctx->pic.ref_mask = 0;
-	ctx->pic.submitted = false;
 
 	return VA_STATUS_SUCCESS;
 }
@@ -695,8 +694,6 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 
 	ctx->queued_request |= 1u << output->index;
 	target->status = VASurfaceRendering;
-	if (last_slice)
-		ctx->pic.submitted = true;
 
 	pthread_mutex_unlock(&ctx->mutex);
 	return VA_STATUS_SUCCESS;
