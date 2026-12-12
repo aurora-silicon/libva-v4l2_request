@@ -194,10 +194,10 @@ unsigned int v4l2r_profile_rt_format(VAProfile profile)
 	case VAProfileH264High10:
 #endif
 	case VAProfileHEVCMain10:
-	case VAProfileVP9Profile2:
-		return VA_RT_FORMAT_YUV420_10;
 	case VAProfileAV1Profile0:
 		return VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10;
+	case VAProfileVP9Profile2:
+		return VA_RT_FORMAT_YUV420_10;
 	default:
 		return VA_RT_FORMAT_YUV420;
 	}
@@ -636,20 +636,27 @@ static void enumerate_decoders(struct v4l2r_driver *drv)
  * can read at least one decoder-only CAPTURE format and write NV12, e.g.
  * the Rockchip RGA reading packed 10-bit NV15.
  */
-static bool video_device_is_converter(const char *path,
-				      struct v4l2r_converter *conv)
+enum v4l2r_converter_rank {
+	V4L2R_CONVERTER_NONE = 0,
+	V4L2R_CONVERTER_FALLBACK,
+	V4L2R_CONVERTER_PRIMARY,
+};
+
+static enum v4l2r_converter_rank
+video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 {
 	struct v4l2_capability capability = {0};
 	struct v4l2_fmtdesc fmtdesc = {0};
 	unsigned int capabilities;
 	bool nv12_capture = false;
-	bool src_convertible = false;
+	bool has_non_va_src = false;
+	bool has_high_depth_src = false;
 	bool raw_yuv_output = false;
 	int fd;
 
 	fd = open(path, O_RDWR | O_NONBLOCK);
 	if (fd < 0)
-		return false;
+		return V4L2R_CONVERTER_NONE;
 
 	if (ioctl(fd, VIDIOC_QUERYCAP, &capability) < 0)
 		goto fail;
@@ -676,9 +683,15 @@ static bool video_device_is_converter(const char *path,
 		conv->pixelformats[conv->nb_pixelformats++] =
 			fmtdesc.pixelformat;
 
-		/* Only useful if it reads a format we cannot hand out. */
-		if (info && !info->va_fourcc && !info->interchange)
-			src_convertible = true;
+		/* Prefer converters that handle formats we cannot hand out
+		 * directly (e.g. NV15); keep >8-bit-only converters (e.g. P010)
+		 * as a fallback so we do not shadow a fuller converter. */
+		if (info && !info->interchange) {
+			if (!info->va_fourcc)
+				has_non_va_src = true;
+			else if (info->bit_depth > 8)
+				has_high_depth_src = true;
+		}
 		if (info && (info->va_fourcc || info->interchange))
 			raw_yuv_output = true;
 
@@ -736,20 +749,31 @@ static bool video_device_is_converter(const char *path,
 #endif
 
 	close(fd);
-	return (src_convertible || conv->has_av1_film_grain) && nv12_capture;
+	if (!nv12_capture)
+		return V4L2R_CONVERTER_NONE;
+	if (has_non_va_src || conv->has_av1_film_grain)
+		return V4L2R_CONVERTER_PRIMARY;
+	if (has_high_depth_src)
+		return V4L2R_CONVERTER_FALLBACK;
+	return V4L2R_CONVERTER_NONE;
 
 fail:
 	close(fd);
-	return false;
+	return V4L2R_CONVERTER_NONE;
 }
 
 /* Called lazily via v4l2r_converter_available(), with drv->mutex held. */
 static void enumerate_converters(struct v4l2r_driver *drv)
 {
+	struct v4l2r_converter fallback = {0};
+	bool has_fallback = false;
+
 	if (getenv("V4L2R_NO_CONVERT"))
 		return;
 
 	for (int i = 0; i < 64; i++) {
+		struct v4l2r_converter candidate = {0};
+		enum v4l2r_converter_rank rank;
 		char video_path[32];
 		bool is_decoder = false;
 
@@ -766,17 +790,35 @@ static void enumerate_converters(struct v4l2r_driver *drv)
 		if (is_decoder)
 			continue;
 
-		if (!video_device_is_converter(video_path, &drv->converter))
+		rank = video_device_is_converter(video_path, &candidate);
+		if (rank == V4L2R_CONVERTER_NONE)
 			continue;
 
-		snprintf(drv->converter.video_path,
-			 sizeof(drv->converter.video_path), "%s", video_path);
+		snprintf(candidate.video_path, sizeof(candidate.video_path),
+			 "%s", video_path);
+		if (rank == V4L2R_CONVERTER_PRIMARY) {
+			drv->converter = candidate;
+			drv->has_converter = true;
+			v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
+				   "converter-detect", 0,
+				   "detected format converter %s [%s]",
+				   video_path, drv->converter.card);
+			return;
+		}
+
+		if (!has_fallback) {
+			fallback = candidate;
+			has_fallback = true;
+		}
+	}
+
+	if (has_fallback) {
+		drv->converter = fallback;
 		drv->has_converter = true;
 		v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_INFO, V4L2R_DIAG_INFO,
 			   "converter-detect", 0,
 			   "detected format converter %s [%s]",
-			   video_path, drv->converter.card);
-		return;
+			   drv->converter.video_path, drv->converter.card);
 	}
 }
 
@@ -1065,7 +1107,10 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 
 	for (int i = 0; i < num_attribs; i++) {
 		if (attrib_list[i].type == VAConfigAttribRTFormat) {
-			if (!(attrib_list[i].value & config->rt_format)) {
+			unsigned int rt_format =
+				attrib_list[i].value & config->rt_format;
+
+			if (!rt_format) {
 				pthread_mutex_lock(&drv->mutex);
 				v4l2r_handles_free(&drv->configs, id);
 				pthread_mutex_unlock(&drv->mutex);
@@ -1076,6 +1121,8 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 					   vaProfileStr(profile));
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 			}
+			config->rt_format = rt_format;
+			config->attributes[0].value = rt_format;
 			continue;
 		}
 
