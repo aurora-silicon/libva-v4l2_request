@@ -263,6 +263,70 @@ static void references(void)
     free(log);
 }
 
+/* FFmpeg fills a frame_num gap by reusing the previous reference's surface,
+ * so one surface can appear twice in the DPB with different frame_num, POC,
+ * or short/long-term flags. */
+static void shared_surface(void)
+{
+    codec.decode_mode = V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED;
+    for (unsigned int long_term = 0; long_term < 2; long_term++) {
+        uint32_t flags = long_term ? VA_PICTURE_H264_LONG_TERM_REFERENCE :
+                                     VA_PICTURE_H264_SHORT_TERM_REFERENCE;
+        const VAPictureH264 gap = {.picture_id = ids[0], .frame_idx = 2,
+            .flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+            .TopFieldOrderCnt = 10, .BottomFieldOrderCnt = 10};
+        /* LongTermFrameIdx may numerically equal the gap's frame_num. */
+        const VAPictureH264 decoded = {.picture_id = ids[0],
+            .frame_idx = long_term ? 2 : 1, .flags = flags,
+            .TopFieldOrderCnt = 8, .BottomFieldOrderCnt = 8};
+        const VAPictureH264 next = {.picture_id = ids[2], .frame_idx = 3,
+            .flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+            .TopFieldOrderCnt = 16, .BottomFieldOrderCnt = 16};
+
+        begin();
+        VAPictureParameterBufferH264 pic = codec.va_pic;
+        pic.frame_num = 4;
+        pic.CurrPic.TopFieldOrderCnt = pic.CurrPic.BottomFieldOrderCnt = 12;
+        pic.ReferenceFrames[0] = next;
+        pic.ReferenceFrames[1] = gap;
+        pic.ReferenceFrames[2] = decoded;
+        h264_fill_picture(&ctx, &pic);
+
+        VASliceParameterBufferH264 b = {.slice_type = SLICE_B,
+            .slice_data_size = header(SLICE_B),
+            .num_ref_idx_l0_active_minus1 = 1};
+        b.RefPicList0[0] = decoded;
+        b.RefPicList0[1] = gap;
+        b.RefPicList1[0] = next;
+        assert(render(&b) == VA_STATUS_SUCCESS);
+        assert(h264_end_picture(&ctx) == VA_STATUS_SUCCESS && submitted == 1);
+
+        const struct v4l2_h264_dpb_entry *dpb = codec.decode_params.dpb;
+        assert(submitted_slice.ref_pic_list0[0].index == 2);
+        assert(dpb[submitted_slice.ref_pic_list0[0].index].top_field_order_cnt == 8);
+        assert(!!(dpb[submitted_slice.ref_pic_list0[0].index].flags &
+                  V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) == !!long_term);
+        assert(submitted_slice.ref_pic_list0[1].index == 1);
+        assert(dpb[submitted_slice.ref_pic_list0[1].index].top_field_order_cnt == 10);
+        assert(submitted_slice.ref_pic_list1[0].index == 0);
+    }
+
+    /* A client that only sets picture_id on RefPicList still matches via fallback. */
+    begin();
+    VAPictureParameterBufferH264 pic = codec.va_pic;
+    pic.ReferenceFrames[0] = (VAPictureH264){.picture_id = ids[0], .frame_idx = 5,
+        .flags = VA_PICTURE_H264_LONG_TERM_REFERENCE,
+        .TopFieldOrderCnt = 8, .BottomFieldOrderCnt = 8};
+    pic.ReferenceFrames[1].flags = VA_PICTURE_H264_INVALID;
+    h264_fill_picture(&ctx, &pic);
+    VASliceParameterBufferH264 p = {.slice_type = SLICE_P,
+        .slice_data_size = header(SLICE_P)};
+    p.RefPicList0[0] = (VAPictureH264){.picture_id = ids[0]};
+    assert(render(&p) == VA_STATUS_SUCCESS);
+    assert(h264_end_picture(&ctx) == VA_STATUS_SUCCESS && submitted == 1);
+    assert(submitted_slice.ref_pic_list0[0].index == 0);
+}
+
 int main(int argc, char **argv)
 {
     struct rlimit core = {0, 0};
@@ -280,6 +344,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "incomplete")) incomplete();
     else if (!strcmp(argv[1], "slice-count")) slice_count();
     else if (!strcmp(argv[1], "references")) references();
+    else if (!strcmp(argv[1], "shared-surface")) shared_surface();
     else if (!strcmp(argv[1], "unsupported-partition")) unsupported_partition();
     else if (!strcmp(argv[1], "unsupported-extension")) unsupported_extension();
     else if (!strcmp(argv[1], "unsupported-fmo")) unsupported_fmo();
