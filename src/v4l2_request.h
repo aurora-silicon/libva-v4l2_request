@@ -26,6 +26,7 @@
 #ifndef V4L2_REQUEST_H
 #define V4L2_REQUEST_H
 
+#include <linux/dma-buf.h>
 #include <linux/videodev2.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -88,6 +89,14 @@ static inline uint64_t v4l2r_now_ns(void)
  * V4L2_PIX_FMT_NV12_10BE_8L128 is the big-endian 'AX12' code, a different
  * value from the little-endian code here.
  */
+/* Linux 6.0 UAPI; older headers lack both the struct and the ioctl. */
+#ifndef DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+struct dma_buf_export_sync_file {
+	__u32 flags;
+	__s32 fd;
+};
+#define DMA_BUF_IOCTL_EXPORT_SYNC_FILE	_IOWR(DMA_BUF_BASE, 2, struct dma_buf_export_sync_file)
+#endif
 #ifndef V4L2_PIX_FMT_APPLE_AX12
 #define V4L2_PIX_FMT_APPLE_AX12		v4l2_fourcc('A', 'X', '1', '2')
 #endif

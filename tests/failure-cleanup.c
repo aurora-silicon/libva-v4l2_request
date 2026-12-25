@@ -240,6 +240,8 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
          * Required format setup and actual submitted work must report error. */
         optional_failure = request == VIDIOC_ENUM_FMT &&
             !V4L2_TYPE_IS_OUTPUT(((struct v4l2_fmtdesc *)arg)->type);
+        /* The frame is queued by then and vaSyncSurface() still covers it. */
+        if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) optional_failure = true;
         if (request == VIDIOC_G_FMT) {
             struct v4l2_format *f = arg;
             optional_failure = !V4L2_TYPE_IS_OUTPUT(f->type) &&
@@ -389,6 +391,10 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     if (request == VIDIOC_REQBUFS ||
         request == VIDIOC_S_EXT_CTRLS || request == VIDIOC_S_CTRL || request == VIDIOC_S_SELECTION)
         return 0;
+    if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) { /* no fences modelled */
+        errno = ENOTTY;
+        return -1;
+    }
     fprintf(stderr, "unmodelled ioctl %s %#lx\n", name, request); abort();
 }
 int __wrap_poll(struct pollfd *p, nfds_t n, int timeout)
