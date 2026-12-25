@@ -44,6 +44,15 @@ static VAStatus submit_target(struct v4l2r_context *context)
     return v4l2r_decode(context, NULL, 0, true, true);
 }
 
+/* A codec whose pictures predict only from the previous one. */
+static VASurfaceID previous_id;
+static VAStatus submit_predicted(struct v4l2r_context *context)
+{
+    if (!v4l2r_surface_timestamp(context, previous_id))
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    return submit_target(context);
+}
+
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
     (void)fd;
@@ -358,7 +367,8 @@ int main(int argc, char **argv)
         assert(v4l2r_DestroyImage(&va, copied.image_id) == VA_STATUS_SUCCESS);
         assert(table.vaDestroySurfaces(&va, &sid, 1) == VA_STATUS_SUCCESS);
     } else if (!strcmp(argv[1], "dmabuf-endpicture-sync") ||
-               !strcmp(argv[1], "mmap-endpicture-sync")) {
+               !strcmp(argv[1], "mmap-endpicture-sync") ||
+               !strcmp(argv[1], "failed-previous-picture")) {
         struct VADriverVTable table = {0};
         struct v4l2r_codec codec = { .end_picture = submit_target };
         VAContextID cid = v4l2r_handles_alloc(&drv.contexts, sizeof(ctx));
@@ -395,6 +405,24 @@ int main(int argc, char **argv)
         c->captures[1] = c->captures[0];
         c->captures[1].surface = second;
         c->captures[1].dmabuf_fd[0] = 102;
+
+        if (!strcmp(argv[1], "failed-previous-picture")) {
+            /* The client never synchronizes. The decoder has failed the first
+             * picture by the time the one that predicts from it begins. */
+            assert(table.vaBeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);
+            assert(table.vaEndPicture(&va, cid) == VA_STATUS_SUCCESS);
+            capture_available = 1;
+            capture_flags = V4L2_BUF_FLAG_ERROR;
+            codec.end_picture = submit_predicted;
+            previous_id = sid;
+            queued = 0;
+            assert(table.vaBeginPicture(&va, cid, second_id) == VA_STATUS_SUCCESS);
+            assert(table.vaEndPicture(&va, cid) == VA_STATUS_ERROR_INVALID_BUFFER);
+            assert(!queued && !c->failed);
+            pthread_mutex_destroy(&c->mutex);
+            teardown();
+            return 0;
+        }
 
         /* Submit another surface before the first CAPTURE is readable. */
         assert(table.vaBeginPicture(&va, cid, sid) == VA_STATUS_SUCCESS);

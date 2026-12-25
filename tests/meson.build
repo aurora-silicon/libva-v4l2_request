@@ -70,7 +70,7 @@ regression_cases = ['decode-error', 'submission-error', 'export-error', 'reuse-t
                     'context-lifetime', 'context-error', 'context-timeout',
                     'output-grown', 'request-timeout',
                     'bitstream-overflow', 'derive-bounds', 'invalid-poll',
-                    'dmabuf-endpicture-sync', 'mmap-endpicture-sync',
+                    'dmabuf-endpicture-sync', 'mmap-endpicture-sync', 'failed-previous-picture',
                     'dmabuf-late-fence', 'dmabuf-no-fence', 'mmap-no-fence-wait',
                     'other-driver-no-fence-wait']
 # image-bounds needs the P010 capture format from Linux 6.0 UAPI headers.
