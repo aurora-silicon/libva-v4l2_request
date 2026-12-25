@@ -444,11 +444,19 @@ static void h264_fill_dpb(struct v4l2r_context *ctx,
 	}
 }
 
+/*
+ * Several DPB entries can share one surface: FFmpeg fills a frame_num gap
+ * (8.2.5.2) by reusing the previous reference's surface with a different
+ * frame_num and picture order count. Match by (surface, frame_idx, long_term)
+ * first, falling back to the first matching surface if a client omits them.
+ */
 static int h264_reference_index(struct v4l2r_context *ctx,
 				const VAPictureH264 *ref)
 {
 	struct h264_context *codec = ctx->codec_priv;
+	bool long_term = ref->flags & VA_PICTURE_H264_LONG_TERM_REFERENCE;
 	uint64_t timestamp;
+	int fallback = -1;
 
 	if ((ref->flags & VA_PICTURE_H264_INVALID) ||
 	    ref->picture_id == VA_INVALID_SURFACE)
@@ -459,11 +467,17 @@ static int h264_reference_index(struct v4l2r_context *ctx,
 
 	for (unsigned int j = 0; j < 16; j++) {
 		const struct v4l2_h264_dpb_entry *entry = &codec->decode_params.dpb[j];
-		if ((entry->flags & V4L2_H264_DPB_ENTRY_FLAG_VALID) &&
-		    entry->reference_ts == timestamp)
+
+		if (!(entry->flags & V4L2_H264_DPB_ENTRY_FLAG_VALID) ||
+		    entry->reference_ts != timestamp)
+			continue;
+		if (entry->frame_num == ref->frame_idx &&
+		    long_term == !!(entry->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM))
 			return j;
+		if (fallback < 0)
+			fallback = j;
 	}
-	return -1;
+	return fallback;
 }
 
 static bool h264_slice_refs_valid(struct v4l2r_context *ctx,
