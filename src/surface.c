@@ -2400,7 +2400,7 @@ VAStatus v4l2r_surface_copy_shadow(struct v4l2r_surface *surface)
 {
 	struct v4l2r_context *ctx = surface->ctx;
 	struct v4l2r_readback rb = V4L2R_READBACK_INIT;
-	struct v4l2r_frame_view src, dst;
+	struct v4l2r_frame_view src, dst = {0};
 	VAStatus status;
 
 	if (!ctx || surface->capture_index < 0 || !surface->shadow ||

@@ -149,7 +149,9 @@ As of 2026-09-15:
   For each new picture written into an already exported buffer, call `vaSyncSurface()`
   on that surface and check for success before reading it through another API.
   `vaEndPicture()` can return while decoding is still in progress. A previous sync
-  on the same buffer covers only the previous picture.
+  on the same buffer covers only the previous picture. Chrome does not sync; it is
+  covered by the write fence that the AVD kernel driver puts on the dma-buf, and
+  `vaEndPicture()` returns only once that fence is there or the picture is done.
 - **Kernel driver bugs** in AVD itself can hang or crash the system; the kernel patches in
   [omarchy-m1-video](https://github.com/iconidentify/omarchy-m1-video) fix several of them.
 

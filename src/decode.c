@@ -611,6 +611,45 @@ VAStatus v4l2r_append_output(struct v4l2r_context *ctx, const void *data,
 	return VA_STATUS_SUCCESS;
 }
 
+/*
+ * Clients that show an exported surface without vaSyncSurface() (Chrome)
+ * rely on the write fence the kernel puts on the dma-buf. AVD adds it when
+ * the frame gets its turn, after MEDIA_REQUEST_IOC_QUEUE has returned; until
+ * then the buffer looks idle and its old picture is shown. Return once the
+ * fence is there or the frame is done. An AVD that adds no fence makes
+ * this a wait for the decode; one without the query (before 6.0) leaves the
+ * client with vaSyncSurface(). The caller holds ctx->mutex.
+ */
+static void wait_for_write_fence(const struct v4l2r_output_buffer *output,
+				 int dmabuf_fd)
+{
+	uint64_t deadline = v4l2r_now_ns() +
+			    (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000;
+
+	for (;;) {
+		struct dma_buf_export_sync_file sync = {
+			.flags = DMA_BUF_SYNC_READ,
+			.fd = -1,
+		};
+		struct pollfd fence = { .events = POLLIN };
+		struct pollfd request = {
+			.fd = output->request_fd,
+			.events = POLLPRI,
+		};
+		int pending;
+
+		if (ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &sync) < 0)
+			return;
+		fence.fd = sync.fd;
+		pending = poll(&fence, 1, 0) == 0;
+		close(sync.fd);
+		if (pending || poll(&request, 1, 0) != 0 ||
+		    v4l2r_now_ns() >= deadline)
+			return;
+		usleep(50);
+	}
+}
+
 static VAStatus queue_decode(struct v4l2r_context *ctx,
 			     struct v4l2_ext_control *controls,
 			     unsigned int count,
@@ -714,6 +753,12 @@ static VAStatus queue_decode(struct v4l2r_context *ctx,
 
 	ctx->queued_request |= 1u << output->index;
 	target->status = VASurfaceRendering;
+
+	/* Other decoders add no fence: the wait would last the whole decode. */
+	if (last_slice && ctx->is_avd &&
+	    ctx->capture_memory == V4L2_MEMORY_DMABUF)
+		wait_for_write_fence(output,
+				     ctx->captures[target->capture_index].dmabuf_fd[0]);
 
 	pthread_mutex_unlock(&ctx->mutex);
 	return VA_STATUS_SUCCESS;

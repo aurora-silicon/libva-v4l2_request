@@ -868,6 +868,11 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         pthread_mutex_unlock(&model.mutex);
         return 0;
     }
+    if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) { /* no fences modelled */
+        pthread_mutex_unlock(&model.mutex);
+        errno = ENOTTY;
+        return -1;
+    }
     fprintf(stderr, "concurrent-stress: unmodelled ioctl %#lx\n", request);
     abort();
 

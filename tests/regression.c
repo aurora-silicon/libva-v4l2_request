@@ -23,7 +23,12 @@ static struct v4l2r_surface *surface;
 static VASurfaceID sid;
 static int capture_available, capture_flags, poll_ready = 1, queued;
 static int output_available, output_index, capture_index;
+/* DMA_BUF_IOCTL_EXPORT_SYNC_FILE: which query first finds the decoder's
+ * fence, or -1 for a kernel without the ioctl. */
+#define FENCE_FD 200
+static int fence_from = -1, fence_queries;
 static short poll_extra;
+static bool request_pending;
 static unsigned char pixels[64 * 6];
 static VAStatus failed_flush(struct v4l2r_context *context, struct v4l2r_surface *target)
 {
@@ -49,6 +54,17 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
+        struct dma_buf_export_sync_file *sync = arg;
+        if (fence_from < 0) {
+            errno = ENOTTY;
+            return -1;
+        }
+        assert(sync->flags == DMA_BUF_SYNC_READ);
+        fence_queries++;
+        sync->fd = FENCE_FD;
+        return 0;
+    }
     if (request == VIDIOC_DQBUF) {
         struct v4l2_buffer *b = arg;
         if (V4L2_TYPE_IS_OUTPUT(b->type) && output_available) {
@@ -76,6 +92,16 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
     (void)timeout;
+    if (count == 1 && fds->fd == FENCE_FD) {
+        /* No fence yet reads as signalled; the decoder's is pending. */
+        bool pending = fence_queries >= fence_from;
+        fds->revents = pending ? 0 : POLLIN;
+        return !pending;
+    }
+    if (request_pending && count == 1 && fds->events == POLLPRI) {
+        fds->revents = 0;
+        return 0;
+    }
     for (nfds_t i = 0; i < count; i++)
         fds[i].revents = poll_ready ? fds[i].events | poll_extra : 0;
     return poll_ready ? (int)count : 0;
@@ -399,6 +425,29 @@ int main(int argc, char **argv)
         assert(table.vaSyncSurface(&va, sid) == VA_STATUS_ERROR_OPERATION_FAILED);
         assert(c->failed && surface->decode_status == VA_STATUS_ERROR_OPERATION_FAILED);
         pthread_mutex_destroy(&c->mutex);
+    } else if (!strcmp(argv[1], "dmabuf-late-fence") ||
+               !strcmp(argv[1], "dmabuf-no-fence") ||
+               !strcmp(argv[1], "mmap-no-fence-wait") ||
+               !strcmp(argv[1], "other-driver-no-fence-wait")) {
+        bool late = !strcmp(argv[1], "dmabuf-late-fence");
+        bool avd = strcmp(argv[1], "other-driver-no-fence-wait");
+        bool dmabuf = strcmp(argv[1], "mmap-no-fence-wait");
+
+        /* Late: two queries find nothing while the frame is still queued,
+         * the third finds the fence. None: the frame is already done. */
+        fence_from = late ? 3 : INT_MAX;
+        ctx.is_avd = avd;
+        ctx.capture_memory = dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
+        ctx.output[0].request_fd = 103;
+        ctx.pic.output = &ctx.output[0];
+        ctx.pic.target = surface;
+        static unsigned char bitstream[64];
+        ctx.output[0].addr = bitstream;
+        request_pending = late;
+        assert(v4l2r_decode(&ctx, NULL, 0, true, true) == VA_STATUS_SUCCESS);
+        assert(fence_queries == (late ? 3 : avd && dmabuf ? 1 : 0));
+        /* The wait takes nothing off the queues. */
+        assert(ctx.queued_capture == 1 && !ctx.failed);
     } else {
         abort();
     }
