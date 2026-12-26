@@ -549,6 +549,10 @@ VAStatus v4l2r_picture_begin(struct v4l2r_context *ctx,
 {
 	struct v4l2r_output_buffer *output;
 
+	/* The codec looks its references up before the target is bound. Collect
+	 * finished pictures now, or a failed previous one still looks good. */
+	v4l2r_reap_capture(ctx);
+
 	output = next_output(ctx);
 	if (!output)
 		return VA_STATUS_ERROR_OPERATION_FAILED;
