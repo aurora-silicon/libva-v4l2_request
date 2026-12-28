@@ -642,6 +642,37 @@ enum v4l2r_converter_rank {
 	V4L2R_CONVERTER_PRIMARY,
 };
 
+static bool converter_has_transform(int fd)
+{
+	static const uint32_t ids[] = {
+		V4L2_CID_ROTATE, V4L2_CID_HFLIP, V4L2_CID_VFLIP,
+	};
+
+	for (unsigned int i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+		struct v4l2_queryctrl query = { .id = ids[i] };
+
+		if (ioctl(fd, VIDIOC_QUERYCTRL, &query) < 0 ||
+		    (query.flags & V4L2_CTRL_FLAG_DISABLED))
+			return false;
+	}
+	return true;
+}
+
+static bool converter_has_selection(int fd)
+{
+	struct v4l2_selection crop = {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.target = V4L2_SEL_TGT_CROP,
+	};
+	struct v4l2_selection compose = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+		.target = V4L2_SEL_TGT_COMPOSE,
+	};
+
+	return ioctl(fd, VIDIOC_G_SELECTION, &crop) >= 0 &&
+	       ioctl(fd, VIDIOC_G_SELECTION, &compose) >= 0;
+}
+
 static enum v4l2r_converter_rank
 video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 {
@@ -751,6 +782,9 @@ video_device_is_converter(const char *path, struct v4l2r_converter *conv)
 		}
 	}
 #endif
+
+	conv->has_transform = converter_has_transform(fd);
+	conv->has_selection = converter_has_selection(fd);
 
 	close(fd);
 	if (!nv12_capture)

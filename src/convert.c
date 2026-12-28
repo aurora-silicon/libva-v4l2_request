@@ -725,12 +725,15 @@ VAStatus v4l2r_QueryVideoProcPipelineCaps(VADriverContextP va_ctx,
 
 	memset(pipeline_caps, 0, sizeof(*pipeline_caps));
 
-	pipeline_caps->rotation_flags = (1 << VA_ROTATION_NONE) |
-					(1 << VA_ROTATION_90) |
-					(1 << VA_ROTATION_180) |
-					(1 << VA_ROTATION_270);
-	pipeline_caps->mirror_flags = VA_MIRROR_HORIZONTAL |
-				      VA_MIRROR_VERTICAL;
+	pipeline_caps->rotation_flags = 1 << VA_ROTATION_NONE;
+	pipeline_caps->mirror_flags = VA_MIRROR_NONE;
+	if (v4l2r_converter_available(drv) && drv->converter.has_transform) {
+		pipeline_caps->rotation_flags |= (1 << VA_ROTATION_90) |
+						 (1 << VA_ROTATION_180) |
+						 (1 << VA_ROTATION_270);
+		pipeline_caps->mirror_flags = VA_MIRROR_HORIZONTAL |
+					      VA_MIRROR_VERTICAL;
+	}
 
 	pipeline_caps->input_color_standards = color_standards;
 	pipeline_caps->num_input_color_standards =
@@ -972,6 +975,59 @@ static int vpp_set_rect(int fd, enum v4l2_buf_type type, uint32_t target,
 	return 0;
 }
 
+/* Rotation and mirroring. */
+static VAStatus vpp_set_transform(struct v4l2r_vpp *vpp,
+			      const struct v4l2r_converter *conv)
+{
+	if (!conv->has_transform)
+		return vpp->rotation == VA_ROTATION_NONE &&
+		       vpp->mirror == VA_MIRROR_NONE ?
+		       VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_PARAMETER;
+
+	/* VA rotation is clockwise, as is the converter's; VA mirroring is
+	 * applied after the rotation, in output coordinates, matching the
+	 * hardware's combined rotate+mirror addressing. */
+	if (vpp_set_control(vpp->fd, V4L2_CID_ROTATE,
+			    (int32_t)vpp->rotation * 90) < 0 ||
+	    vpp_set_control(vpp->fd, V4L2_CID_HFLIP,
+			    !!(vpp->mirror & VA_MIRROR_HORIZONTAL)) < 0 ||
+	    vpp_set_control(vpp->fd, V4L2_CID_VFLIP,
+			    !!(vpp->mirror & VA_MIRROR_VERTICAL)) < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	return VA_STATUS_SUCCESS;
+}
+
+static bool vpp_whole_picture(const VARectangle *region,
+			      const struct v4l2_format *format)
+{
+	return !region->x && !region->y &&
+	       region->width == format->fmt.pix_mp.width &&
+	       region->height == format->fmt.pix_mp.height;
+}
+
+/* The regions to read and write. A converter without crop and compose
+ * rectangles always takes the whole pictures of both formats, so there the
+ * regions must cover them (also when vpp_set_format() widened a format to
+ * match the buffer's stride). */
+static VAStatus vpp_set_regions(struct v4l2r_vpp *vpp,
+			    const struct v4l2r_converter *conv)
+{
+	if (!conv->has_selection) {
+		vpp->effective_dst_region = vpp->dst_region;
+		return vpp_whole_picture(&vpp->src_region, &vpp->output_format) &&
+		       vpp_whole_picture(&vpp->dst_region, &vpp->capture_format) ?
+		       VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_PARAMETER;
+	}
+
+	if (vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+			 V4L2_SEL_TGT_CROP, &vpp->src_region, NULL) < 0 ||
+	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+			 V4L2_SEL_TGT_COMPOSE, &vpp->dst_region,
+			 &vpp->effective_dst_region) < 0)
+		return VA_STATUS_ERROR_OPERATION_FAILED;
+	return VA_STATUS_SUCCESS;
+}
+
 /*
  * (Re)configure the converter for the source and destination buffer
  * layouts. Formats cannot change while buffers are allocated, so a layout
@@ -986,6 +1042,7 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 	struct v4l2r_driver *drv = ctx->drv;
 	struct v4l2_requestbuffers reqbufs;
 	enum v4l2_buf_type type;
+	VAStatus status = VA_STATUS_ERROR_OPERATION_FAILED;
 
 	if (vpp->fd >= 0 &&
 	    vpp->src_pixelformat == src->pixelformat &&
@@ -1026,21 +1083,17 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 	    dst->plane_size[0])
 		goto fail;
 
-	/* VA rotation is clockwise, as is the converter's; VA mirroring is
-	 * applied after the rotation, in output coordinates, matching the
-	 * hardware's combined rotate+mirror addressing. */
-	if (vpp_set_control(vpp->fd, V4L2_CID_ROTATE,
-			    (int32_t)vpp->rotation * 90) < 0 ||
-	    vpp_set_control(vpp->fd, V4L2_CID_HFLIP,
-			    !!(vpp->mirror & VA_MIRROR_HORIZONTAL)) < 0 ||
-	    vpp_set_control(vpp->fd, V4L2_CID_VFLIP,
-			    !!(vpp->mirror & VA_MIRROR_VERTICAL)) < 0 ||
-	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-			 V4L2_SEL_TGT_CROP, &vpp->src_region, NULL) < 0 ||
-	    vpp_set_rect(vpp->fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-			 V4L2_SEL_TGT_COMPOSE, &vpp->dst_region,
-			 &vpp->effective_dst_region) < 0 ||
-	    !vpp_region_valid(&vpp->effective_dst_region, dst->width, dst->height))
+	status = vpp_set_transform(vpp, &drv->converter);
+	if (status == VA_STATUS_SUCCESS)
+		status = vpp_set_regions(vpp, &drv->converter);
+	if (status == VA_STATUS_ERROR_INVALID_PARAMETER)
+		v4l2r_diag(ctx, V4L2R_DIAG_LEVEL_WARNING, V4L2R_DIAG_UNSUPPORTED,
+			   "vpp-setup", 0,
+			   "converter cannot do the requested rotation, mirroring or regions");
+	if (status != VA_STATUS_SUCCESS)
+		goto fail;
+	status = VA_STATUS_ERROR_OPERATION_FAILED;
+	if (!vpp_region_valid(&vpp->effective_dst_region, dst->width, dst->height))
 		goto fail;
 
 	reqbufs = (struct v4l2_requestbuffers) {
@@ -1088,7 +1141,7 @@ static VAStatus vpp_configure(struct v4l2r_context *ctx,
 
 fail:
 	vpp_teardown(vpp);
-	return VA_STATUS_ERROR_OPERATION_FAILED;
+	return status;
 }
 
 /* Queue the source and destination dma-bufs and wait the job out. */

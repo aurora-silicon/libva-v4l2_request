@@ -9,7 +9,7 @@ failure_cleanup = executable('failure-cleanup', 'failure-cleanup.c', driver_sour
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
   link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
-              '-Wl,--wrap=open', '-Wl,--wrap=close', '-Wl,--wrap=dup',
+              '-Wl,--wrap=open', '-Wl,--wrap=access', '-Wl,--wrap=close', '-Wl,--wrap=dup',
               '-Wl,--wrap=fcntl', '-Wl,--wrap=mmap', '-Wl,--wrap=munmap',
               '-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free',
               '-Wl,--wrap=open64', '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
@@ -19,7 +19,7 @@ dimensions = executable('dimensions', 'dimensions.c', driver_sources,
   include_directories: [root_inc, include_directories('../src')],
   dependencies: [libva_dep, libdrm_dep, threads_dep],
   link_args: ['-Wl,--wrap=ioctl', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk',
-              '-Wl,--wrap=open', '-Wl,--wrap=close', '-Wl,--wrap=dup',
+              '-Wl,--wrap=open', '-Wl,--wrap=access', '-Wl,--wrap=close', '-Wl,--wrap=dup',
               '-Wl,--wrap=fcntl', '-Wl,--wrap=mmap', '-Wl,--wrap=munmap',
               '-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free',
               '-Wl,--wrap=open64', '-Wl,--wrap=__open_2', '-Wl,--wrap=__open64_2',
@@ -46,10 +46,16 @@ foreach case : ['control', 'capture-queue', 'request-queue', 'dequeue-error', 'p
                 'converter-stale-ready', 'converter-eintr', 'converter-eagain',
                 'converter-source-eagain', 'sweep-export-probes', 'sweep-vpp-stride', 'sweep-vpp-border',
                 'sweep-vpp-reduce', 'sweep-vpp-expand', 'sweep-vpp-odd-compose',
-                'rollback-error', 'poll-interrupt-deadline']
+                'vpp-plain', 'rollback-error', 'poll-interrupt-deadline']
   test('failure-' + case, failure_cleanup, args: [case], timeout: 15,
     env: case in linear_export_failures ? linear_export_env : {})
 endforeach
+# The model converter needs the P010 format from Linux 6.0 UAPI headers to be detected.
+if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1
+  foreach case : ['vpp-detect']
+    test('failure-' + case, failure_cleanup, args: [case], timeout: 15)
+  endforeach
+endif
 foreach case : ['normal', 'early-export', 'held-image']
   test('failure-churn-' + case, failure_cleanup, args: ['churn-' + case], timeout: 120)
 endforeach

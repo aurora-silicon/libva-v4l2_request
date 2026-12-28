@@ -267,6 +267,10 @@ struct v4l2r_converter {
 	uint32_t capture_pixelformats[V4L2R_MAX_PIXELFORMATS];
 	unsigned int nb_capture_pixelformats;
 	bool has_av1_film_grain;
+	/* Rotation and mirroring controls, and crop and compose rectangles.
+	 * Both are optional: the Apple scaler has them from the M5 on. */
+	bool has_transform;
+	bool has_selection;
 };
 
 /*

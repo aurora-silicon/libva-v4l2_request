@@ -38,6 +38,10 @@ static struct { void *ptr; size_t size; } maps[LIMIT], heaps[LIMIT];
 static unsigned int fd_count, op, fail_at, injected, queues;
 static bool armed, packed, single_plane, hold, sliced, dequeue_blocked, fast_clock;
 static bool pitch_retry, fail_rollback, optional_failure;
+/* The M1 to M4 scaler: no rotation, mirroring, crop or compose. */
+static bool plain_converter;
+/* Let driver detection find the converter as /dev/video0. */
+static bool detect_converter;
 static uint64_t model_ns;
 static unsigned long fail_ioctl;
 static int fail_type = -1, fail_errno = EIO;
@@ -136,9 +140,19 @@ static unsigned int fd_slot(int fd)
     assert(fds[n].generation == value / LIMIT);
     return n;
 }
+int __real_access(const char *path, int mode);
+int __wrap_access(const char *path, int mode)
+{
+    if (detect_converter && !strncmp(path, "/dev/video", 10)) {
+        errno = ENOENT;
+        return strcmp(path, "/dev/video0") ? -1 : 0;
+    }
+    return __real_access(path, mode);
+}
 int __wrap_open(const char *path, int flags, ...)
 {
     (void)flags;
+    if (detect_converter && !strcmp(path, "/dev/video0")) return new_fd(CONVERTER);
     if (!strncmp(path, "/sys/class/video4linux/", 23) ||
         !strncmp(path, "/dev/video", 10)) {
         errno = ENOENT;
@@ -265,6 +279,19 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     if (request == VIDIOC_QUERYCAP) {
         struct v4l2_capability *c = arg;
         c->capabilities = single_plane ? V4L2_CAP_VIDEO_M2M : V4L2_CAP_VIDEO_M2M_MPLANE;
+        if (fds[i].kind == CONVERTER) c->capabilities |= V4L2_CAP_STREAMING;
+        return 0;
+    }
+    if (request == VIDIOC_ENUM_FMT && fds[i].kind == CONVERTER) {
+        static const uint32_t formats[] = {
+            V4L2_PIX_FMT_NV12,
+#if HAVE_V4L2_PIX_FMT_P010
+            V4L2_PIX_FMT_P010,
+#endif
+        };
+        struct v4l2_fmtdesc *f = arg;
+        if (f->index >= sizeof(formats) / sizeof(formats[0])) { errno = EINVAL; return -1; }
+        f->pixelformat = formats[f->index];
         return 0;
     }
     if (request == VIDIOC_ENUM_FMT) {
@@ -388,6 +415,18 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         else fds[i].capture_queued = fds[i].capture_ready = 0;
         return 0;
     }
+    if (plain_converter && fds[i].kind == CONVERTER &&
+        (request == VIDIOC_S_CTRL || request == VIDIOC_S_SELECTION ||
+         request == VIDIOC_QUERYCTRL || request == VIDIOC_G_SELECTION)) {
+        errno = ENOTTY;
+        return -1;
+    }
+    if (detect_converter && (request == VIDIOC_QUERYCTRL || request == VIDIOC_G_SELECTION ||
+                             request == VIDIOC_QUERY_EXT_CTRL)) {
+        if (request != VIDIOC_QUERY_EXT_CTRL) return 0;
+        errno = EINVAL; /* no film grain */
+        return -1;
+    }
     if (request == VIDIOC_REQBUFS ||
         request == VIDIOC_S_EXT_CTRLS || request == VIDIOC_S_CTRL || request == VIDIOC_S_SELECTION)
         return 0;
@@ -468,6 +507,7 @@ static void setup(void)
     drv->decoders[0].pixelformats[0] = V4L2_PIX_FMT_H264;
     strcpy(drv->converter.video_path, "model-converter");
     drv->converter_probed = drv->has_converter = true;
+    drv->converter.has_transform = drv->converter.has_selection = !plain_converter;
     drv->encoders_probed = true;
     drv->converter.nb_pixelformats = 2;
     drv->converter.pixelformats[0] = V4L2_PIX_FMT_NV12;
@@ -907,6 +947,64 @@ static unsigned int sweep_run(const char *name, unsigned int point)
     assert_lifecycle_resources(baseline);
     teardown(); return count;
 }
+static VAStatus vpp_blit(VAContextID id, VASurfaceID dst, VAProcPipelineParameterBuffer params)
+{
+    VABufferID buf;
+    assert(table.vaBeginPicture(&va, id, dst) == VA_STATUS_SUCCESS);
+    assert(v4l2r_CreateBuffer(&va, id, VAProcPipelineParameterBufferType,
+        sizeof(params), 1, &params, &buf) == VA_STATUS_SUCCESS);
+    assert(table.vaRenderPicture(&va, id, &buf, 1) == VA_STATUS_SUCCESS);
+    return table.vaEndPicture(&va, id);
+}
+/* Forget the converter of setup() and let the driver look for it. */
+static void detect(void)
+{
+    memset(&drv->converter, 0, sizeof(drv->converter));
+    drv->converter_probed = drv->has_converter = false;
+    detect_converter = true;
+    assert(v4l2r_converter_available(drv));
+    assert(!strcmp(drv->converter.video_path, "/dev/video0"));
+}
+static void vpp_detect(void)
+{
+    for (unsigned int n = 0; n < 2; n++) {
+        plain_converter = n;
+        setup(); detect();
+        assert(drv->converter.has_transform == !plain_converter);
+        assert(drv->converter.has_selection == !plain_converter);
+        teardown();
+    }
+}
+/* Whole pictures scale without the optional controls and rectangles;
+ * anything that needs them fails, and the next plain blit works again. */
+static void vpp_plain(void)
+{
+    plain_converter = true;
+    setup();
+    V4L2R_CONFIG(drv, cfg)->codec = NULL;
+    V4L2R_CONFIG(drv, cfg)->profile = VAProfileNone;
+    VAContextID id = context();
+    VASurfaceID src = surface(), dst = surface();
+    assert(v4l2r_surface_alloc_backing(drv, V4L2R_SURFACE(drv, src)) == VA_STATUS_SUCCESS);
+    VAProcPipelineCaps caps;
+    assert(v4l2r_QueryVideoProcPipelineCaps(&va, id, NULL, 0, &caps) == VA_STATUS_SUCCESS);
+    assert(caps.rotation_flags == 1 << VA_ROTATION_NONE && caps.mirror_flags == VA_MIRROR_NONE);
+    VARectangle part = {0, 0, 48, 48};
+    const VAProcPipelineParameterBuffer whole = {.surface = src};
+    VAProcPipelineParameterBuffer refused[4] = {whole, whole, whole, whole};
+    refused[0].rotation_state = VA_ROTATION_90;
+    refused[1].mirror_state = VA_MIRROR_VERTICAL;
+    refused[2].surface_region = &part;
+    refused[3].output_region = &part;
+    for (unsigned int n = 0; n < 4; n++) {
+        assert(vpp_blit(id, dst, whole) == VA_STATUS_SUCCESS);
+        assert(table.vaSyncSurface(&va, dst) == VA_STATUS_SUCCESS);
+        assert(vpp_blit(id, dst, refused[n]) == VA_STATUS_ERROR_INVALID_PARAMETER);
+    }
+    assert(vpp_blit(id, dst, whole) == VA_STATUS_SUCCESS);
+    V4L2R_CONFIG(drv, cfg)->codec = &codec;
+    teardown();
+}
 static void sweep(const char *name)
 {
     unsigned int count = sweep_run(name, 0);
@@ -920,6 +1018,8 @@ int main(int argc, char **argv)
     const char *test = argv[1];
     if (!strncmp(test, "sweep-", 6)) { sweep(test + 6); return 0; }
     if (!strncmp(test, "churn-", 6)) { churn(test + 6); return 0; }
+    if (!strcmp(test, "vpp-detect")) { vpp_detect(); return 0; }
+    if (!strcmp(test, "vpp-plain")) { vpp_plain(); return 0; }
     hold = sliced = !strncmp(test, "partial-", 8);
     setup();
     VAContextID id = context(); VASurfaceID sid = surface();
