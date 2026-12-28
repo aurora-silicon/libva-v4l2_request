@@ -1005,6 +1005,89 @@ static void vpp_plain(void)
     V4L2R_CONFIG(drv, cfg)->codec = &codec;
     teardown();
 }
+#if HAVE_V4L2_PIX_FMT_P010
+/* Whether a video processing config, its surfaces and its pipeline all offer
+ * P010. They must agree: clients check different ones. */
+static bool vpp_offers_p010(VAContextID id)
+{
+    VAConfigID config;
+    VASurfaceAttrib attribs[8];
+    VAConfigAttrib rt = {.type = VAConfigAttribRTFormat};
+    VAProcPipelineCaps caps;
+    unsigned int n = 8;
+    VAProfile profile; VAEntrypoint entrypoint; int nb = 1;
+    bool surfaces = false;
+    assert(v4l2r_CreateConfig(&va, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &config) == VA_STATUS_SUCCESS);
+    assert(v4l2r_QueryConfigAttributes(&va, config, &profile, &entrypoint, &rt, &nb) == VA_STATUS_SUCCESS);
+    assert(v4l2r_QuerySurfaceAttributes(&va, config, attribs, &n) == VA_STATUS_SUCCESS);
+    for (unsigned int i = 0; i < n; i++)
+        surfaces |= attribs[i].type == VASurfaceAttribPixelFormat &&
+                    attribs[i].value.value.i == VA_FOURCC_P010;
+    assert(v4l2r_QueryVideoProcPipelineCaps(&va, id, NULL, 0, &caps) == VA_STATUS_SUCCESS);
+    bool offers = caps.num_output_pixel_formats == 2 && caps.output_pixel_format[1] == VA_FOURCC_P010;
+    assert(offers == surfaces && offers == !!(rt.value & VA_RT_FORMAT_YUV420_10));
+    assert(v4l2r_DestroyConfig(&va, config) == VA_STATUS_SUCCESS);
+    return offers;
+}
+/* A P010 target is written as P010, and only by a converter that offers it. */
+static void vpp_p010(void)
+{
+    setup();
+    drv->converter.pixelformats[drv->converter.nb_pixelformats++] = V4L2_PIX_FMT_P010;
+    V4L2R_CONFIG(drv, cfg)->codec = NULL;
+    V4L2R_CONFIG(drv, cfg)->profile = VAProfileNone;
+    VAContextID id = context();
+    VASurfaceAttrib p010 = {
+        .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+        .value = {.type = VAGenericValueTypeInteger, .value.i = VA_FOURCC_P010},
+    };
+    VASurfaceID wide[2], narrow = surface();
+    assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420_10, 64, 64, wide, 2, &p010, 1) == VA_STATUS_SUCCESS);
+    assert(v4l2r_surface_alloc_backing(drv, V4L2R_SURFACE(drv, wide[0])) == VA_STATUS_SUCCESS);
+    VAConfigAttrib attrib = {.type = VAConfigAttribRTFormat};
+    assert(!vpp_offers_p010(id));
+    VAProcPipelineParameterBuffer params = {.surface = wide[0]};
+    assert(v4l2r_GetConfigAttributes(&va, VAProfileNone, VAEntrypointVideoProc, &attrib, 1) == VA_STATUS_SUCCESS);
+    assert(attrib.value == VA_RT_FORMAT_YUV420);
+    assert(vpp_blit(id, wide[1], params) == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+
+    drv->converter.capture_pixelformats[0] = V4L2_PIX_FMT_NV12;
+    drv->converter.capture_pixelformats[1] = V4L2_PIX_FMT_P010;
+    drv->converter.nb_capture_pixelformats = 2;
+    assert(v4l2r_GetConfigAttributes(&va, VAProfileNone, VAEntrypointVideoProc, &attrib, 1) == VA_STATUS_SUCCESS);
+    assert(attrib.value == (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
+    assert(vpp_offers_p010(id));
+    /* The same context follows the target from one format to the other. */
+    const struct { VASurfaceID sid; uint32_t pixelformat; } steps[] = {
+        {wide[1], V4L2_PIX_FMT_P010}, {narrow, V4L2_PIX_FMT_NV12}, {wide[1], V4L2_PIX_FMT_P010},
+    };
+    for (unsigned int n = 0; n < 3; n++) {
+        assert(vpp_blit(id, steps[n].sid, params) == VA_STATUS_SUCCESS);
+        const struct v4l2_format *format = &fds[fd_slot(V4L2R_CONTEXT(drv, id)->vpp->fd)].formats[0];
+        assert(format->fmt.pix_mp.pixelformat == steps[n].pixelformat);
+    }
+    /* Borders are drawn on 8-bit samples only. */
+    VARectangle part = {8, 8, 48, 48};
+    params.output_region = &part;
+    params.output_background_color = 0xffff0000;
+    assert(vpp_blit(id, wide[1], params) == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    params.output_region = NULL;
+    params.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+    params.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
+    assert(vpp_blit(id, wide[1], params) == VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
+    memset(&params.input_color_properties, 0, sizeof(params.input_color_properties));
+    memset(&params.output_color_properties, 0, sizeof(params.output_color_properties));
+    /* Rows the decoder pads a buffer with are no border, although FFmpeg
+     * always asks for a black background. */
+    VASurfaceID padded;
+    assert(v4l2r_CreateSurfaces2(&va, VA_RT_FORMAT_YUV420_10, 64, 56, &padded, 1, &p010, 1) == VA_STATUS_SUCCESS);
+    assert(v4l2r_surface_alloc_backing(drv, V4L2R_SURFACE(drv, padded)) == VA_STATUS_SUCCESS);
+    V4L2R_SURFACE(drv, padded)->backing->height = 64;
+    assert(vpp_blit(id, padded, params) == VA_STATUS_SUCCESS);
+    V4L2R_CONFIG(drv, cfg)->codec = &codec;
+    teardown();
+}
+#endif
 static void sweep(const char *name)
 {
     unsigned int count = sweep_run(name, 0);
@@ -1020,6 +1103,9 @@ int main(int argc, char **argv)
     if (!strncmp(test, "churn-", 6)) { churn(test + 6); return 0; }
     if (!strcmp(test, "vpp-detect")) { vpp_detect(); return 0; }
     if (!strcmp(test, "vpp-plain")) { vpp_plain(); return 0; }
+#if HAVE_V4L2_PIX_FMT_P010
+    if (!strcmp(test, "vpp-p010")) { vpp_p010(); return 0; }
+#endif
     hold = sliced = !strncmp(test, "partial-", 8);
     setup();
     VAContextID id = context(); VASurfaceID sid = surface();

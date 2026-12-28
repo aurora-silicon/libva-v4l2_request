@@ -52,7 +52,7 @@ foreach case : ['control', 'capture-queue', 'request-queue', 'dequeue-error', 'p
 endforeach
 # The model converter needs the P010 format from Linux 6.0 UAPI headers to be detected.
 if conf.get('HAVE_V4L2_PIX_FMT_P010') == 1
-  foreach case : ['vpp-detect']
+  foreach case : ['vpp-detect', 'vpp-p010']
     test('failure-' + case, failure_cleanup, args: [case], timeout: 15)
   endforeach
 endif

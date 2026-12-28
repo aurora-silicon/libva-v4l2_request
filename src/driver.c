@@ -1150,6 +1150,7 @@ VAStatus v4l2r_CreateConfig(VADriverContextP va_ctx, VAProfile profile,
 	config->rt_format = is_encode ?
 		(profile == VAProfileHEVCMain10 ?
 			VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420) :
+		profile == VAProfileNone ? v4l2r_vpp_rt_format(drv) :
 		v4l2r_profile_rt_format(profile);
 
 	config->attributes[0].type = VAConfigAttribRTFormat;
@@ -1285,7 +1286,9 @@ VAStatus v4l2r_GetConfigAttributes(VADriverContextP va_ctx, VAProfile profile,
 	for (int i = 0; i < num_attribs; i++) {
 		switch (attrib_list[i].type) {
 		case VAConfigAttribRTFormat:
-			attrib_list[i].value = v4l2r_profile_rt_format(profile);
+			attrib_list[i].value = profile == VAProfileNone ?
+				v4l2r_vpp_rt_format(v4l2r_driver(va_ctx)) :
+				v4l2r_profile_rt_format(profile);
 			break;
 		default:
 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
