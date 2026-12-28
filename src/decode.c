@@ -207,6 +207,7 @@ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
 			  buffer->request_fd);
 	} else {
 		ctx->queued_capture |= UINT64_C(1) << buffer->index;
+		ctx->captures[buffer->index].queue_gen++;
 		/* Count decode submissions on the CAPTURE queue: one per frame,
 		 * and completed only when the decode (and thus its reference
 		 * reads) actually finishes, unlike the OUTPUT bitstream buffer
@@ -339,9 +340,49 @@ static int dequeue_completed_buffers(struct v4l2r_context *ctx,
 	}
 }
 
+/*
+ * Poll for a CAPTURE completion with ctx->mutex dropped, so the decoding
+ * thread can queue the next frame while another thread (a client syncing or
+ * exporting a frame, or a second decode context on the same display) waits.
+ * Returns with ctx->mutex held. A slice that ends before the deadline returns
+ * 0 so the caller re-checks its condition under the mutex.
+ */
+static int poll_capture_unlocked(struct v4l2r_context *ctx, uint64_t deadline)
+{
+	uint64_t slice = v4l2r_now_ns() + (uint64_t)V4L2R_SYNC_SLICE_MS * 1000000;
+	struct v4l2r_driver *drv = ctx->drv;
+	int fd = ctx->video_fd;
+	bool drop_api = v4l2r_api_holder == drv && v4l2r_api_drop_ok;
+	bool overlap = false;
+	int ret;
+
+	ctx->waiters++;
+	/* vaSyncSurface()/vaExportSurfaceHandle() run under api_mutex, which
+	 * vaBeginPicture() and sibling contexts also take: release it too,
+	 * taken again before ctx->mutex to preserve lock order. */
+	if (drop_api) {
+		v4l2r_api_holder = NULL;
+		overlap = v4l2r_api_unlock_blocking(drv);
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+	ret = v4l2r_poll_until(fd, POLLIN, slice < deadline ? slice : deadline);
+	if (drop_api) {
+		v4l2r_api_relock_blocking(drv, overlap);
+		v4l2r_api_holder = drv;
+	}
+	pthread_mutex_lock(&ctx->mutex);
+	if (--ctx->waiters == 0)
+		pthread_cond_broadcast(&ctx->waiters_cond);
+
+	if (ret == -ETIMEDOUT && v4l2r_now_ns() < deadline)
+		return 0;
+	return ret;
+}
+
 static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
 {
 	uint64_t deadline = 0;
+	uint64_t gen = ctx->captures[index].queue_gen;
 
 	if (!(ctx->queued_capture & (UINT64_C(1) << index)))
 		return 0;
@@ -354,6 +395,22 @@ static int wait_on_capture_locked(struct v4l2r_context *ctx, uint32_t index)
 		if (!deadline)
 			deadline = v4l2r_now_ns() +
 				   (uint64_t)V4L2R_POLL_TIMEOUT_MS * 1000000;
+		if (ctx->sync_unlocked) {
+			ret = poll_capture_unlocked(ctx, deadline);
+			/* Another thread may have dequeued this frame (and queued
+			 * the buffer again for a later one) while unlocked. */
+			if (!(ctx->queued_capture & (UINT64_C(1) << index)) ||
+			    ctx->captures[index].queue_gen != gen)
+				return 0;
+			if (ctx->failed)
+				return -EIO;
+			if (ret < 0)
+				return ret;
+			ret = dequeue_buffer(ctx, ctx->capture_format.type);
+			if (ret < 0 && ret != -EAGAIN && ret != -EINTR)
+				return ret;
+			continue;
+		}
 		ret = v4l2r_poll_until(ctx->video_fd, POLLIN, deadline);
 		if (ret < 0)
 			return ret;
@@ -421,6 +478,20 @@ static int wait_completed_locked(struct v4l2r_context *ctx, uint64_t target)
 	 * Completion is in submission order, so this drains exactly the frames
 	 * submitted up to the target sequence. */
 	while (ctx->completed < target && ctx->queued_capture) {
+		if (ctx->sync_unlocked) {
+			int ret = poll_capture_unlocked(ctx, deadline);
+
+			if (ctx->completed >= target || !ctx->queued_capture)
+				break;
+			if (ctx->failed)
+				return -EIO;
+			if (ret < 0)
+				return ret;
+			ret = dequeue_buffer(ctx, ctx->capture_format.type);
+			if (ret < 0 && ret != -EAGAIN && ret != -EINTR)
+				return ret;
+			continue;
+		}
 		int ret = v4l2r_poll_until(ctx->video_fd, POLLIN, deadline);
 		if (ret < 0)
 			return ret;
