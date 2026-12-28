@@ -1057,6 +1057,15 @@ static void vpp_p010(void)
     assert(v4l2r_GetConfigAttributes(&va, VAProfileNone, VAEntrypointVideoProc, &attrib, 1) == VA_STATUS_SUCCESS);
     assert(attrib.value == (VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10));
     assert(vpp_offers_p010(id));
+    /* HDR transfer functions only survive with explicit properties. */
+    VAProcPipelineCaps caps;
+    bool explicit_in = false, explicit_out = false;
+    assert(v4l2r_QueryVideoProcPipelineCaps(&va, id, NULL, 0, &caps) == VA_STATUS_SUCCESS);
+    for (unsigned int n = 0; n < caps.num_input_color_standards; n++)
+        explicit_in |= caps.input_color_standards[n] == VAProcColorStandardExplicit;
+    for (unsigned int n = 0; n < caps.num_output_color_standards; n++)
+        explicit_out |= caps.output_color_standards[n] == VAProcColorStandardExplicit;
+    assert(explicit_in && explicit_out);
     /* The same context follows the target from one format to the other. */
     const struct { VASurfaceID sid; uint32_t pixelformat; } steps[] = {
         {wide[1], V4L2_PIX_FMT_P010}, {narrow, V4L2_PIX_FMT_NV12}, {wide[1], V4L2_PIX_FMT_P010},

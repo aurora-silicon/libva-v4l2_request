@@ -732,6 +732,10 @@ VAStatus v4l2r_QueryVideoProcPipelineCaps(VADriverContextP va_ctx,
 		VAProcColorStandardBT601,
 		VAProcColorStandardBT709,
 		VAProcColorStandardBT2020,
+		/* The converter keeps the YUV encoding, so any primaries and
+		 * transfer function pass through. Without this, FFmpeg picks
+		 * BT.2020 for PQ video and labels the result as SDR. */
+		VAProcColorStandardExplicit,
 	};
 	static uint32_t pixel_formats[] = {
 		VA_FOURCC_NV12,
