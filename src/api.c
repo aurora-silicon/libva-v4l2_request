@@ -12,6 +12,9 @@
  */
 #include "v4l2_request.h"
 
+_Thread_local struct v4l2r_driver *v4l2r_api_holder;
+_Thread_local bool v4l2r_api_drop_ok;
+
 /* @pre runs first under api_mutex, before the entrypoint looks up any
  * object: collecting a queued encode frame drops api_mutex, so it must
  * not happen while a looked-up pointer is held. A failed @pre is the
@@ -24,6 +27,7 @@ static VAStatus locked_##name params \
 					    memory_order_relaxed); \
 	VAStatus result; \
 	pthread_mutex_lock(&drv->api_mutex); \
+	v4l2r_api_holder = drv; \
 	if (overlap) \
 		v4l2r_overlap_locked_enter(); \
 	result = (pre); \
@@ -31,6 +35,7 @@ static VAStatus locked_##name params \
 		result = v4l2r_##name args; \
 	if (overlap) \
 		v4l2r_overlap_locked_exit(); \
+	v4l2r_api_holder = NULL; \
 	pthread_mutex_unlock(&drv->api_mutex); \
 	return result; \
 }

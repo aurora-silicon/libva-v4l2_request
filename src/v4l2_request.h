@@ -79,6 +79,14 @@ static inline uint64_t v4l2r_now_ns(void)
 /* Upper bound on any single wait for the hardware (buffer/request/fence). */
 #define V4L2R_POLL_TIMEOUT_MS		2000
 
+/* Wait for CAPTURE completions with ctx->mutex dropped (V4L2R_SYNC_UNLOCKED),
+ * so a thread syncing one frame does not block another thread submitting the
+ * next; 0 keeps the mutex held across the wait. */
+#define V4L2R_SYNC_UNLOCKED_DEFAULT	1
+/* An unlocked wait re-checks its buffer under the mutex at least this often,
+ * covering a completion dequeued by another thread just before the poll. */
+#define V4L2R_SYNC_SLICE_MS		2
+
 /* In-flight job slots on the format converter, per decode context. */
 #define V4L2R_CONVERT_SLOTS		4
 
@@ -346,6 +354,9 @@ struct v4l2r_surface {
 	VAStatus decode_status;
 	/* Derived images pin their source surface; protected by drv->mutex. */
 	unsigned int image_refs;
+	/* Threads inside an unlocked CAPTURE wait on this surface; protected
+	 * by drv->api_mutex. Prevents DestroySurfaces from freeing it mid-wait. */
+	unsigned int sync_waiters;
 	struct v4l2r_surface_backing *backing;
 	/* DMABUF decode of a client-imported backing the decoder cannot
 	 * write (another pitch, height or layout): the decoder writes this
@@ -451,6 +462,9 @@ struct v4l2r_capture_buffer {
 	 * ctx->completed reaches this value, i.e. until every frame that
 	 * references its current contents has finished decoding. */
 	uint64_t last_ref_seq;
+	/* Bumped on every QBUF: an unlocked waiter whose buffer was dequeued
+	 * and queued again by another thread sees its own frame completed. */
+	uint64_t queue_gen;
 };
 
 struct v4l2r_output_buffer {
@@ -527,6 +541,14 @@ struct v4l2r_context {
 	/* The node video_fd was opened from; NULL for VPP contexts. */
 	const struct v4l2r_decoder *decoder;
 	bool is_avd;
+	/* V4L2R_SYNC_UNLOCKED: CAPTURE waits drop ctx->mutex across poll(). */
+	bool sync_unlocked;
+	/* Threads inside an unlocked CAPTURE wait; teardown waits for zero. */
+	unsigned int waiters;
+	pthread_cond_t waiters_cond;
+	/* DestroyContext is tearing this context down (draining waiters without
+	 * api_mutex); reject new calls on it. Written under drv->mutex + api_mutex. */
+	bool destroying;
 	/* AV1: queue each frame at EndPicture instead of holding it until the
 	 * next frame (the decoder ignores refresh_frame_flags). */
 	bool av1_submit_at_end;
@@ -891,6 +913,13 @@ struct v4l2r_driver {
 };
 
 void v4l2r_lock_surface_api(struct VADriverVTable *vtable);
+/* The driver whose api_mutex this thread holds inside a locked entrypoint
+ * (NULL outside one, or while a wait has released it). */
+extern _Thread_local struct v4l2r_driver *v4l2r_api_holder;
+/* Set around the CAPTURE wait of vaSyncSurface()/vaExportSurfaceHandle():
+ * that wait may release api_mutex, so a thread syncing/exporting one frame
+ * does not block another thread submitting the next (or another context). */
+extern _Thread_local bool v4l2r_api_drop_ok;
 bool v4l2r_api_unlock_blocking(struct v4l2r_driver *drv);
 void v4l2r_api_relock_blocking(struct v4l2r_driver *drv, bool overlap);
 void v4l2r_api_cond_wait(struct v4l2r_driver *drv, pthread_cond_t *cond);

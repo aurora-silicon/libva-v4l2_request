@@ -1544,6 +1544,14 @@ VAStatus v4l2r_CreateContext(VADriverContextP va_ctx, VAConfigID config_id,
 	ctx->video_fd = -1;
 	ctx->media_fd = -1;
 	pthread_mutex_init(&ctx->mutex, NULL);
+	pthread_cond_init(&ctx->waiters_cond, NULL);
+	{
+		const char *unlocked = getenv("V4L2R_SYNC_UNLOCKED");
+
+		ctx->sync_unlocked = (unlocked && *unlocked) ?
+				     atoi(unlocked) > 0 :
+				     V4L2R_SYNC_UNLOCKED_DEFAULT;
+	}
 	for (unsigned int i = 0; i < V4L2R_OUTPUT_BUFFERS; i++)
 		ctx->output[i].request_fd = -1;
 	/* A failed QUERYBUF can leave a hole before the next kernel index.
@@ -1802,9 +1810,14 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 	struct v4l2r_surface *surface;
 	struct v4l2r_surface *abandoned;
 
-	ctx = V4L2R_CONTEXT_GET(drv, context_id);
-	if (!ctx)
+	pthread_mutex_lock(&drv->mutex);
+	ctx = V4L2R_CONTEXT(drv, context_id);
+	if (!ctx || ctx->destroying) {
+		pthread_mutex_unlock(&drv->mutex);
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
+	}
+	ctx->destroying = true;
+	pthread_mutex_unlock(&drv->mutex);
 	if (ctx->enc) {
 		if (ctx->enc->destroying)
 			return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -1855,6 +1868,28 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 		}
 	}
 
+	/* No thread may still poll this context's fd once STREAMOFF and
+	 * close() begin. */
+	pthread_mutex_lock(&ctx->mutex);
+	while (ctx->waiters) {
+		bool drop_api = v4l2r_api_holder == drv;
+		bool overlap = false;
+
+		/* A waiter that released api_mutex needs it again to leave. */
+		if (drop_api) {
+			v4l2r_api_holder = NULL;
+			overlap = v4l2r_api_unlock_blocking(drv);
+		}
+		pthread_cond_wait(&ctx->waiters_cond, &ctx->mutex);
+		if (drop_api) {
+			pthread_mutex_unlock(&ctx->mutex);
+			v4l2r_api_relock_blocking(drv, overlap);
+			v4l2r_api_holder = drv;
+			pthread_mutex_lock(&ctx->mutex);
+		}
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+
 	if (ctx->video_fd >= 0 && (ctx->streaming || ctx->output_streaming)) {
 		type = ctx->output_format.type;
 		ioctl(ctx->video_fd, VIDIOC_STREAMOFF, &type);
@@ -1895,6 +1930,7 @@ VAStatus v4l2r_DestroyContext(VADriverContextP va_ctx, VAContextID context_id)
 	if (ctx->codec && ctx->codec->uninit && ctx->codec_priv)
 		ctx->codec->uninit(ctx);
 	free(ctx->codec_priv);
+	pthread_cond_destroy(&ctx->waiters_cond);
 	pthread_mutex_destroy(&ctx->mutex);
 
 	pthread_mutex_lock(&drv->mutex);
@@ -1925,7 +1961,7 @@ VAStatus v4l2r_BeginPicture(VADriverContextP va_ctx, VAContextID context_id,
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
 	surface = V4L2R_SURFACE_GET(drv, render_target);
 
-	if (!ctx) {
+	if (!ctx || ctx->destroying) {
 		v4l2r_diag(NULL, V4L2R_DIAG_LEVEL_DEBUG, V4L2R_DIAG_CLIENT,
 			   "begin-picture", 0, "invalid context 0x%08x",
 			   context_id);
@@ -2020,7 +2056,7 @@ VAStatus v4l2r_RenderPicture(VADriverContextP va_ctx, VAContextID context_id,
 	VAStatus status;
 
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
-	if (!ctx)
+	if (!ctx || ctx->destroying)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	if (ctx->enc && ctx->enc->destroying)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -2069,7 +2105,7 @@ VAStatus v4l2r_EndPicture(VADriverContextP va_ctx, VAContextID context_id)
 	VAStatus status;
 
 	ctx = V4L2R_CONTEXT_GET(drv, context_id);
-	if (!ctx)
+	if (!ctx || ctx->destroying)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
 	if (ctx->enc && ctx->enc->destroying)
 		return VA_STATUS_ERROR_INVALID_CONTEXT;
