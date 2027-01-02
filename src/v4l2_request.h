@@ -267,6 +267,10 @@ struct v4l2r_converter {
 	uint32_t capture_pixelformats[V4L2R_MAX_PIXELFORMATS];
 	unsigned int nb_capture_pixelformats;
 	bool has_av1_film_grain;
+	/* Rotation and mirroring controls, and crop and compose rectangles.
+	 * Both are optional: the Apple scaler has them from the M5 on. */
+	bool has_transform;
+	bool has_selection;
 };
 
 /*
@@ -1178,13 +1182,14 @@ VAStatus v4l2r_fgs_schedule(struct v4l2r_context *ctx,
 struct v4l2r_vpp {
 	int fd;				/* configured converter, -1 until first blit */
 	struct v4l2_format output_format;	/* source */
-	struct v4l2_format capture_format;	/* destination, NV12 */
+	struct v4l2_format capture_format;	/* destination, NV12 or P010 */
 
 	/* Geometry the converter is currently configured for; a change in
 	 * any of these forces a reconfiguration (V4L2 formats cannot change
 	 * while buffers are allocated). */
 	uint32_t src_pixelformat;
 	uint32_t src_width, src_height, src_pitch;
+	uint32_t dst_pixelformat;
 	uint32_t dst_width, dst_height, dst_pitch;
 
 	/* The scaler rejects control and selection changes while streaming. */
@@ -1204,6 +1209,8 @@ struct v4l2r_vpp {
 	bool have_params;
 };
 
+/* The render target formats the converter writes for video processing. */
+unsigned int v4l2r_vpp_rt_format(struct v4l2r_driver *drv);
 VAStatus v4l2r_vpp_create(struct v4l2r_context *ctx);
 void v4l2r_vpp_destroy(struct v4l2r_context *ctx);
 

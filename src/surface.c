@@ -571,10 +571,12 @@ VAStatus v4l2r_QuerySurfaceAttributes(VADriverContextP va_ctx, VAConfigID config
 		 * turns into NV12 in hardware; nothing can display NV15 directly).
 		 * Advertising P010 alongside would make FFmpeg pick it as the exact
 		 * match and bypass the converter, landing on the slow CPU readback
-		 * path, so it is only offered when no converter exists.
+		 * path, so it is only offered when no converter exists. Video
+		 * processing writes P010 with the converter itself.
 		 */
 		if ((cfg->rt_format & VA_RT_FORMAT_YUV420_10) &&
-		    !v4l2r_tenbit_via_converter(drv)) {
+		    (cfg->entrypoint == VAEntrypointVideoProc ||
+		     !v4l2r_tenbit_via_converter(drv))) {
 			attrib_list[i].type = VASurfaceAttribPixelFormat;
 			attrib_list[i].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
 			attrib_list[i].value.type = VAGenericValueTypeInteger;
